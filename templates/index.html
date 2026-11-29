@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>网页狼人杀</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+</head>
+<body>
+  <div class="page">
+    <header class="top">
+      <h1>网页狼人杀</h1>
+      <p class="sub">6~9 人本地联机 · 适合课程演示</p>
+    </header>
+
+    <section id="gate" class="panel">
+      <label>昵称
+        <input id="name" maxlength="12" placeholder="例如：阿柚" />
+      </label>
+      <div class="row">
+        <button id="btn-create" type="button">创建房间</button>
+        <span class="or">或</span>
+        <input id="room-code" maxlength="5" placeholder="房间号" class="code" />
+        <button id="btn-join" type="button" class="ghost">加入房间</button>
+      </div>
+      <p class="hint">单人测试：开多个浏览器标签，用不同昵称加入同一房间。</p>
+    </section>
+
+    <section id="game" class="hidden">
+      <div class="meta panel">
+        <div>
+          <div class="label">房间</div>
+          <div id="meta-room" class="value"></div>
+        </div>
+        <div>
+          <div class="label">阶段</div>
+          <div id="meta-phase" class="value"></div>
+        </div>
+        <div>
+          <div class="label">你的身份</div>
+          <div id="meta-role" class="value"></div>
+        </div>
+        <div>
+          <div class="label">天数</div>
+          <div id="meta-day" class="value">-</div>
+        </div>
+      </div>
+
+      <div class="grid">
+        <div class="panel">
+          <h2>座位</h2>
+          <div id="seats" class="seats"></div>
+        </div>
+
+        <div class="panel">
+          <h2>操作</h2>
+          <div id="actions"></div>
+          <div id="toast" class="toast"></div>
+        </div>
+
+        <div class="panel log-panel">
+          <h2>战报</h2>
+          <div id="log" class="log"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
