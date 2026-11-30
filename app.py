@@ -21,7 +21,15 @@ def index():
 def _broadcast(state) -> None:
     eng = rooms.engine(state)
     for p in state.players:
+        if p.is_bot:
+            continue
         socketio.emit("state", eng.view_for(p.sid), to=p.sid)
+
+
+def _after_change(state) -> None:
+    """状态变化后：机器人行动，再广播给人类。"""
+    rooms.engine(state).run_bots()
+    _broadcast(state)
 
 
 @socketio.on("create_room")
@@ -64,7 +72,7 @@ def on_reconnect(data):
         return
     join_room(state.room_code)
     emit("joined", {"room_code": state.room_code, "name": name})
-    _broadcast(state)
+    _after_change(state)
 
 
 @socketio.on("start_game")
@@ -77,17 +85,65 @@ def on_start(_data=None):
         return
     n = len(state.players)
     if n < 6:
-        emit("error", {"message": "至少需要 6 名玩家才能开始"})
+        emit("error", {"message": "至少需要 6 名玩家才能开始（可点「补机器人」）"})
         return
-    if n > 9:
-        emit("error", {"message": "最多 9 名玩家"})
+    if n > 12:
+        emit("error", {"message": "最多 12 名玩家"})
         return
     try:
         rooms.engine(state).start()
     except ValueError as e:
         emit("error", {"message": str(e)})
         return
+    _after_change(state)
+
+
+@socketio.on("fill_bots")
+def on_fill_bots(data=None):
+    state = _find_state(request.sid)
+    if not state:
+        return
+    if request.sid != state.host_sid:
+        emit("error", {"message": "只有房主可以补位机器人"})
+        return
+    target = 6
+    if isinstance(data, dict) and data.get("target"):
+        try:
+            target = int(data["target"])
+        except (TypeError, ValueError):
+            target = 6
+    err = rooms.engine(state).fill_bots(target=target)
+    if err:
+        emit("error", {"message": err})
+        return
     _broadcast(state)
+
+
+@socketio.on("restart_game")
+def on_restart(_data=None):
+    state = _find_state(request.sid)
+    if not state:
+        return
+    if request.sid != state.host_sid:
+        emit("error", {"message": "只有房主可以重新开局"})
+        return
+    rooms.engine(state).reset_to_lobby()
+    _broadcast(state)
+    socketio.emit("game_reset", {}, room=state.room_code)
+
+
+@socketio.on("leave_room")
+def on_leave_room(_data=None):
+    state = _find_state(request.sid)
+    if not state:
+        emit("left", {})
+        return
+    code = state.room_code
+    leave_room(code)
+    new_state = rooms.leave(request.sid, force=True)
+    emit("left", {})
+    if new_state:
+        _broadcast(new_state)
 
 
 @socketio.on("action")
@@ -104,6 +160,20 @@ def on_action(data):
 
     if kind == "wolf_kill":
         err = eng.wolf_kill(request.sid, int(data["target"]))
+    elif kind == "guard":
+        err = eng.guard_protect(request.sid, int(data["target"]))
+    elif kind == "guard_skip":
+        err = eng.guard_skip(request.sid)
+    elif kind == "mech_learn":
+        target = data.get("target")
+        seat = int(target) if target not in (None, "", "skip", 0, "0") else None
+        err, learn_info = eng.mech_learn(request.sid, seat)
+        if learn_info and not learn_info.get("skipped"):
+            extra = {"mech_learn": learn_info}
+    elif kind == "medium_check":
+        err, result = eng.medium_check(request.sid, int(data["target"]))
+        if result:
+            extra = {"seer_result": result, "target": int(data["target"])}
     elif kind == "seer_check":
         err, result = eng.seer_check(request.sid, int(data["target"]))
         if result:
@@ -122,12 +192,17 @@ def on_action(data):
         target_seat = int(target) if target not in (None, "", "skip") else None
         err = eng.hunter_shoot(request.sid, target_seat)
     elif kind == "ack_announce":
-        # 房主确认昨夜信息后进入讨论
-        if state.phase == "day_announce" and request.sid == state.host_sid:
-            state.phase = "day_talk"
-            state.add_log("进入白天讨论。")
-        else:
-            err = "无法确认公告"
+        err = eng.ack_announce(request.sid)
+    elif kind == "sheriff_run":
+        err = eng.sheriff_run(request.sid, bool(data.get("run")))
+    elif kind == "sheriff_withdraw":
+        err = eng.sheriff_withdraw(request.sid, bool(data.get("withdraw")))
+    elif kind == "sheriff_elect":
+        err = eng.sheriff_vote(request.sid, int(data.get("target", 0)))
+    elif kind == "sheriff_transfer":
+        target = data.get("target")
+        seat = int(target) if target not in (None, "", "tear", 0, "0", "skip") else None
+        err = eng.sheriff_transfer(request.sid, seat)
     else:
         err = "未知操作"
 
@@ -136,12 +211,12 @@ def on_action(data):
         return
     if extra:
         emit("private", extra)
-    _broadcast(state)
+    _after_change(state)
 
 
 @socketio.on("disconnect")
 def on_disconnect():
-    state = rooms.leave(request.sid)
+    state = rooms.leave(request.sid, force=False)
     if state:
         _broadcast(state)
 

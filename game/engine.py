@@ -1,4 +1,4 @@
-"""房间管理与狼人杀游戏引擎。"""
+"""房间管理与狼人杀游戏引擎（含 12 人机械狼通灵师板）。"""
 
 from __future__ import annotations
 
@@ -9,25 +9,37 @@ from typing import Any
 from uuid import uuid4
 
 from .roles import (
-    ROLE_CAMP,
     ROLE_NAME_ZH,
     Camp,
     Role,
+    is_wolf_role,
     role_list_for_count,
 )
 
 
 PHASE_ZH = {
     "lobby": "大厅等待",
+    "night_guard": "夜晚 · 守卫守护",
     "night_werewolf": "夜晚 · 狼人行动",
+    "night_mech_learn": "夜晚 · 机械狼学习",
+    "night_medium": "夜晚 · 通灵师查验",
     "night_seer": "夜晚 · 预言家查验",
     "night_witch": "夜晚 · 女巫行动",
     "day_announce": "白天 · 公布昨夜",
+    "sheriff_run": "白天 · 上警报名",
+    "sheriff_withdraw": "白天 · 警上退水",
+    "sheriff_elect": "白天 · 警下投票",
+    "sheriff_transfer": "警徽移交",
     "day_talk": "白天 · 发言讨论",
     "day_vote": "白天 · 投票放逐",
     "hunter_shot": "猎人开枪",
     "ended": "游戏结束",
 }
+
+BOT_NAMES = [
+    "阿月", "阿影", "阿森", "阿夜", "阿川", "阿星", "阿岚", "阿泽",
+    "阿霜", "阿衡", "阿野", "阿朔",
+]
 
 
 @dataclass
@@ -38,13 +50,18 @@ class Player:
     role: Role | None = None
     alive: bool = True
     ready: bool = False
+    is_bot: bool = False
 
-    def public_dict(self, reveal_role: bool = False) -> dict[str, Any]:
+    def public_dict(
+        self, reveal_role: bool = False, *, is_sheriff: bool = False
+    ) -> dict[str, Any]:
         data = {
             "seat": self.seat,
             "name": self.name,
             "alive": self.alive,
             "ready": self.ready,
+            "is_bot": self.is_bot,
+            "is_sheriff": is_sheriff,
         }
         if reveal_role and self.role is not None:
             data["role"] = self.role.value
@@ -61,8 +78,8 @@ class GameState:
     day: int = 0
     winner: str | None = None
     log: list[str] = field(default_factory=list)
-    # 夜间行动缓存
-    wolf_votes: dict[str, int] = field(default_factory=dict)  # sid -> seat
+
+    wolf_votes: dict[str, int] = field(default_factory=dict)
     seer_check: int | None = None
     seer_result: str | None = None
     witch_save: bool | None = None
@@ -71,9 +88,41 @@ class GameState:
     witch_has_poison: bool = True
     night_victim: int | None = None
     night_deaths: list[int] = field(default_factory=list)
-    day_votes: dict[str, int] = field(default_factory=dict)  # sid -> seat (0=弃权)
+    day_votes: dict[str, int] = field(default_factory=dict)
     pending_hunter_seat: int | None = None
-    last_hunter_from: str | None = None  # "night" | "vote"
+    last_hunter_from: str | None = None
+
+    # 守卫
+    guard_protect: int | None = None
+    last_guard_seat: int | None = None  # 真人守卫昨晚守护
+
+    # 机械狼
+    mech_learned: bool = False
+    mech_learned_role: Role | None = None
+    mech_learned_seat: int | None = None
+    mech_skill_from_day: int = 0  # >= 此天数技能生效（学习次夜）
+    mech_has_hunter: bool = False  # 学猎人当晚即可开枪
+    mech_poison_left: bool = False
+    mech_guard_protect: int | None = None
+    mech_last_guard_seat: int | None = None
+    mech_skip_learn_tonight: bool = False
+    witch_acted: bool = False
+    mech_witch_acted: bool = False
+    medium_acted: bool = False
+
+    # 警长
+    sheriff_seat: int | None = None
+    sheriff_elected: bool = False
+    sheriff_votes: dict[str, int] = field(default_factory=dict)
+    # 上警：sid -> True上警 / False不上警
+    sheriff_run_choice: dict[str, bool] = field(default_factory=dict)
+    # 当前仍在警上的座位
+    sheriff_candidates: list[int] = field(default_factory=list)
+    # 退水阶段：警上 sid -> True退水 / False继续竞选
+    sheriff_withdraw_choice: dict[str, bool] = field(default_factory=dict)
+    # 警长死后：移交结束后去向 "day_talk" | "night" | "hunter"
+    after_sheriff_next: str | None = None
+    pending_hunter_after_sheriff: int | None = None
 
     def player_by_sid(self, sid: str) -> Player | None:
         for p in self.players:
@@ -95,14 +144,53 @@ class GameState:
 
     def add_log(self, msg: str) -> None:
         self.log.append(msg)
-        if len(self.log) > 80:
-            self.log = self.log[-80:]
+        if len(self.log) > 100:
+            self.log = self.log[-100:]
 
 
 class GameEngine:
     def __init__(self, state: GameState):
         self.s = state
 
+    # ---------- 机械狼辅助 ----------
+    def _alive_normal_wolves(self) -> list[Player]:
+        return self.s.alive_by_role(Role.WEREWOLF)
+
+    def _alive_mech(self) -> list[Player]:
+        return self.s.alive_by_role(Role.MECHANICAL_WOLF)
+
+    def _knife_actors(self) -> list[Player]:
+        """今晚谁持有狼刀。"""
+        normals = self._alive_normal_wolves()
+        if normals:
+            return normals
+        # 普通狼人全灭后，机械狼获得狼刀
+        return self._alive_mech()
+
+    def _mech_skills_ready(self) -> bool:
+        return (
+            self.s.mech_learned
+            and self.s.mech_learned_role is not None
+            and self.s.day >= self.s.mech_skill_from_day
+        )
+
+    def _medium_check_result(self, target: Player) -> str:
+        """通灵师看到的真实身份文案（含机械狼伪装）。"""
+        if target.role == Role.MECHANICAL_WOLF:
+            if self.s.mech_learned and self.s.mech_learned_role is not None:
+                return ROLE_NAME_ZH[self.s.mech_learned_role]
+            return "狼人"
+        assert target.role is not None
+        return ROLE_NAME_ZH[target.role]
+
+    def _can_shoot_as_hunter(self, p: Player) -> bool:
+        if p.role == Role.HUNTER:
+            return True
+        if p.role == Role.MECHANICAL_WOLF and self.s.mech_has_hunter:
+            return True
+        return False
+
+    # ---------- 开局 / 夜晚流程 ----------
     def start(self) -> None:
         n = len(self.s.players)
         roles = role_list_for_count(n)
@@ -115,7 +203,24 @@ class GameEngine:
         self.s.witch_has_save = True
         self.s.witch_has_poison = True
         self.s.pending_hunter_seat = None
-        self.s.add_log(f"游戏开始，共 {n} 名玩家，进入第 1 夜。")
+        self.s.last_guard_seat = None
+        self.s.sheriff_seat = None
+        self.s.sheriff_elected = False
+        self.s.sheriff_votes.clear()
+        self.s.sheriff_run_choice.clear()
+        self.s.sheriff_candidates = []
+        self.s.sheriff_withdraw_choice.clear()
+        self.s.after_sheriff_next = None
+        self.s.pending_hunter_after_sheriff = None
+        self.s.mech_learned = False
+        self.s.mech_learned_role = None
+        self.s.mech_learned_seat = None
+        self.s.mech_skill_from_day = 0
+        self.s.mech_has_hunter = False
+        self.s.mech_poison_left = False
+        self.s.mech_last_guard_seat = None
+        board = "「机械狼·通灵师」进阶板" if n == 12 else "标准板"
+        self.s.add_log(f"游戏开始（{board}），共 {n} 名玩家，进入第 1 夜。")
         self._begin_night()
 
     def _begin_night(self) -> None:
@@ -128,27 +233,128 @@ class GameEngine:
         self.s.night_victim = None
         self.s.night_deaths = []
         self.s.day_votes.clear()
-        self.s.phase = "night_werewolf"
+        self.s.guard_protect = None
+        self.s.mech_guard_protect = None
+        self.s.mech_skip_learn_tonight = False
+        self.s.witch_acted = False
+        self.s.mech_witch_acted = False
+        self.s.medium_acted = False
         self.s.add_log(f"—— 第 {self.s.day} 夜 ——")
+        self._enter_guard_phase()
 
-        if not self.s.alive_by_role(Role.WEREWOLF):
+    def _enter_guard_phase(self) -> None:
+        guards = self.s.alive_by_role(Role.GUARD)
+        mech_guard = (
+            self._alive_mech()
+            and self._mech_skills_ready()
+            and self.s.mech_learned_role == Role.GUARD
+        )
+        if guards or mech_guard:
+            self.s.phase = "night_guard"
+        else:
+            self._after_guard()
+
+    def guard_protect(self, sid: str, target_seat: int) -> str | None:
+        if self.s.phase != "night_guard":
+            return "当前不是守卫阶段"
+        me = self.s.player_by_sid(sid)
+        if not me or not me.alive:
+            return "行动无效"
+        target = self.s.player_by_seat(target_seat)
+        if not target or not target.alive:
+            return "守护目标无效"
+
+        # 真人守卫
+        if me.role == Role.GUARD:
+            if self.s.last_guard_seat == target_seat:
+                return "不能连续两晚守护同一人"
+            self.s.guard_protect = target_seat
+            self.s.add_log("守卫已完成守护。")
+            # 若机械狼也要守护，等双方；否则进入下一阶段
+            if not (
+                self._alive_mech()
+                and self._mech_skills_ready()
+                and self.s.mech_learned_role == Role.GUARD
+                and self.s.mech_guard_protect is None
+            ):
+                self.s.last_guard_seat = target_seat
+                self._after_guard()
+            else:
+                self.s.last_guard_seat = target_seat
+            return None
+
+        # 机械狼学到的守卫
+        if (
+            me.role == Role.MECHANICAL_WOLF
+            and self._mech_skills_ready()
+            and self.s.mech_learned_role == Role.GUARD
+        ):
+            if self.s.mech_last_guard_seat == target_seat:
+                return "不能连续两晚守护同一人"
+            self.s.mech_guard_protect = target_seat
+            self.s.mech_last_guard_seat = target_seat
+            self.s.add_log("守护完成。")
+            # 若真人守卫还没动且存活
+            real = self.s.alive_by_role(Role.GUARD)
+            if real and self.s.guard_protect is None:
+                return None
+            self._after_guard()
+            return None
+
+        return "只有守卫可以守护"
+
+    def guard_skip(self, sid: str) -> str | None:
+        """守卫空守（不推荐，但允许）。"""
+        if self.s.phase != "night_guard":
+            return "当前不是守卫阶段"
+        me = self.s.player_by_sid(sid)
+        if not me or not me.alive:
+            return "行动无效"
+        if me.role == Role.GUARD:
+            self.s.guard_protect = -1  # 空守标记
+            self.s.add_log("守卫选择空守。")
+            if not (
+                self._alive_mech()
+                and self._mech_skills_ready()
+                and self.s.mech_learned_role == Role.GUARD
+                and self.s.mech_guard_protect is None
+            ):
+                self._after_guard()
+            return None
+        if me.role == Role.MECHANICAL_WOLF and self.s.mech_learned_role == Role.GUARD:
+            self.s.mech_guard_protect = -1
+            if self.s.alive_by_role(Role.GUARD) and self.s.guard_protect is None:
+                return None
+            self._after_guard()
+            return None
+        return "无权空守"
+
+    def _after_guard(self) -> None:
+        actors = self._knife_actors()
+        if actors:
+            self.s.phase = "night_werewolf"
+        else:
+            self.s.night_victim = None
             self._after_wolves()
 
     def wolf_kill(self, sid: str, target_seat: int) -> str | None:
         if self.s.phase != "night_werewolf":
             return "当前不是狼人行动阶段"
         me = self.s.player_by_sid(sid)
-        if not me or not me.alive or me.role != Role.WEREWOLF:
-            return "只有存活狼人可以行动"
+        actors = self._knife_actors()
+        if not me or not me.alive or me not in actors:
+            return "你今晚没有狼刀"
         target = self.s.player_by_seat(target_seat)
         if not target or not target.alive:
             return "目标无效"
-        if target.role == Role.WEREWOLF:
-            return "不能刀队友"
+        if me.sid == target.sid:
+            return "不能刀自己"
+        # 普通狼人间不能互刀；可刀机械狼
+        if me.role == Role.WEREWOLF and target.role == Role.WEREWOLF:
+            return "不能刀狼人队友"
         self.s.wolf_votes[sid] = target_seat
 
-        wolves = self.s.alive_by_role(Role.WEREWOLF)
-        if all(w.sid in self.s.wolf_votes for w in wolves):
+        if all(w.sid in self.s.wolf_votes for w in actors):
             self._resolve_wolf_votes()
             self._after_wolves()
         return None
@@ -157,18 +363,113 @@ class GameEngine:
         counts: dict[int, int] = {}
         for seat in self.s.wolf_votes.values():
             counts[seat] = counts.get(seat, 0) + 1
-        # 票数最高；平票随机
         max_v = max(counts.values())
         candidates = [s for s, c in counts.items() if c == max_v]
         self.s.night_victim = random.choice(candidates)
-        self.s.add_log("狼人已选定袭击目标。")
+        self.s.add_log("袭击目标已选定。")
 
     def _after_wolves(self) -> None:
-        seers = self.s.alive_by_role(Role.SEER)
-        if seers:
+        # 机械狼学习（未学习且存活）
+        mechs = self._alive_mech()
+        if mechs and not self.s.mech_learned:
+            self.s.phase = "night_mech_learn"
+            return
+        self._after_mech_learn()
+
+    def mech_learn(
+        self, sid: str, target_seat: int | None
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """返回 (错误信息, 仅机械狼可见的学习结果)。"""
+        if self.s.phase != "night_mech_learn":
+            return "当前不是机械狼学习阶段", None
+        me = self.s.player_by_sid(sid)
+        if not me or not me.alive or me.role != Role.MECHANICAL_WOLF:
+            return "只有机械狼可以学习", None
+        if self.s.mech_learned:
+            return "本局已经学习过", None
+        if target_seat is None or target_seat == 0:
+            if self.s.day == 1:
+                return "第一夜必须学习技能，不能跳过", None
+            self.s.add_log("机械狼选择本夜不学习。")
+            self._after_mech_learn()
+            return None, {"skipped": True}
+        target = self.s.player_by_seat(target_seat)
+        if not target or not target.alive:
+            return "学习目标无效", None
+        if target.sid == me.sid:
+            return "不能学习自己", None
+        assert target.role is not None
+        self.s.mech_learned = True
+        self.s.mech_learned_role = target.role
+        self.s.mech_learned_seat = target_seat
+        self.s.mech_skill_from_day = self.s.day + 1
+        role_zh = ROLE_NAME_ZH[target.role]
+        self.s.add_log("机械狼完成了一次学习。")
+        if target.role == Role.HUNTER:
+            self.s.mech_has_hunter = True
+            self.s.mech_skill_from_day = self.s.day  # 当晚起可开枪
+        elif target.role == Role.WITCH:
+            self.s.mech_poison_left = True
+        skill_when = (
+            "当晚起生效"
+            if target.role == Role.HUNTER
+            else ("无技能" if target.role == Role.VILLAGER else "次夜起生效")
+        )
+        note = (
+            f"你学习了 {target_seat} 号（{target.name}），"
+            f"真实身份是【{role_zh}】，技能{skill_when}。"
+        )
+        me._mech_private_note = note  # type: ignore[attr-defined]
+        info = {
+            "seat": target_seat,
+            "name": target.name,
+            "role": target.role.value,
+            "role_zh": role_zh,
+            "skill_when": skill_when,
+            "note": note,
+        }
+        self._after_mech_learn()
+        return None, info
+
+    def _after_mech_learn(self) -> None:
+        if self.s.alive_by_role(Role.MEDIUM) or (
+            self._alive_mech()
+            and self._mech_skills_ready()
+            and self.s.mech_learned_role == Role.MEDIUM
+        ):
+            self.s.phase = "night_medium"
+            return
+        if self.s.alive_by_role(Role.SEER):
             self.s.phase = "night_seer"
-        else:
-            self._after_seer()
+            return
+        self._after_check()
+
+    def medium_check(self, sid: str, target_seat: int) -> tuple[str | None, str | None]:
+        if self.s.phase != "night_medium":
+            return "当前不是通灵师阶段", None
+        me = self.s.player_by_sid(sid)
+        if not me or not me.alive:
+            return "行动无效", None
+        is_real = me.role == Role.MEDIUM
+        is_mech = (
+            me.role == Role.MECHANICAL_WOLF
+            and self._mech_skills_ready()
+            and self.s.mech_learned_role == Role.MEDIUM
+        )
+        if not is_real and not is_mech:
+            return "只有通灵师可以查验", None
+        target = self.s.player_by_seat(target_seat)
+        if not target or not target.alive:
+            return "目标无效", None
+        if target.sid == sid:
+            return "不能查验自己", None
+        result = self._medium_check_result(target)
+        self.s.seer_check = target_seat
+        self.s.seer_result = result
+        self.s.medium_acted = True
+        self.s.add_log(f"通灵师查验了 {target_seat} 号玩家。")
+        self._after_check()
+        return None, result
 
     def seer_check(self, sid: str, target_seat: int) -> tuple[str | None, str | None]:
         if self.s.phase != "night_seer":
@@ -181,17 +482,18 @@ class GameEngine:
             return "目标无效", None
         if target.sid == sid:
             return "不能查验自己", None
-        camp = ROLE_CAMP[target.role]  # type: ignore[index]
-        result = "狼人" if camp == Camp.WOLF else "好人"
+        result = "狼人" if is_wolf_role(target.role) else "好人"
+        # 未学习机械狼对预言家也显示狼人；已学习则仍按狼营（阵营验）
         self.s.seer_check = target_seat
         self.s.seer_result = result
         self.s.add_log(f"预言家查验了 {target_seat} 号玩家。")
-        self._after_seer()
+        self._after_check()
         return None, result
 
-    def _after_seer(self) -> None:
-        witches = self.s.alive_by_role(Role.WITCH)
-        if witches and (self.s.witch_has_save or self.s.witch_has_poison):
+    def _after_check(self) -> None:
+        self.s.witch_acted = False
+        self.s.mech_witch_acted = False
+        if self._real_witch_needs_action() or self._mech_needs_witch_action():
             self.s.phase = "night_witch"
         else:
             self._resolve_night()
@@ -205,8 +507,39 @@ class GameEngine:
         if self.s.phase != "night_witch":
             return "当前不是女巫阶段"
         me = self.s.player_by_sid(sid)
-        if not me or not me.alive or me.role != Role.WITCH:
-            return "只有存活女巫可以行动"
+        if not me or not me.alive:
+            return "行动无效"
+
+        # 机械狼毒（只有毒药，无解药）
+        if me.role == Role.MECHANICAL_WOLF:
+            if self.s.mech_witch_acted:
+                return "你本夜已行动"
+            if not (
+                self._mech_skills_ready()
+                and self.s.mech_learned_role == Role.WITCH
+                and self.s.mech_poison_left
+            ):
+                return "你还没有毒药技能"
+            if use_save:
+                return "机械狼学到的女巫技能只有毒药"
+            if poison_seat is None:
+                self.s.add_log("毒药未使用。")
+            else:
+                target = self.s.player_by_seat(poison_seat)
+                if not target or not target.alive:
+                    return "毒杀目标无效"
+                if self.s.witch_poison is None:
+                    self.s.witch_poison = poison_seat
+                    self.s.mech_poison_left = False
+                    self.s.add_log(f"有玩家对 {poison_seat} 号使用了毒药。")
+            self.s.mech_witch_acted = True
+            self._try_finish_witch_phase()
+            return None
+
+        if me.role != Role.WITCH:
+            return "只有女巫可以行动"
+        if self.s.witch_acted:
+            return "你本夜已行动"
         if use_save and poison_seat is not None:
             return "同一晚只能使用一瓶药"
         if use_save:
@@ -214,6 +547,9 @@ class GameEngine:
                 return "解药已用完"
             if self.s.night_victim is None:
                 return "今夜无人被刀，无需解药"
+            # 首夜不能自救（机械狼通灵师板常见规则）
+            if self.s.day == 1 and self.s.night_victim == me.seat:
+                return "首夜不能自救"
             self.s.witch_save = True
             self.s.witch_has_save = False
             self.s.add_log("女巫使用了解药。")
@@ -223,13 +559,42 @@ class GameEngine:
             target = self.s.player_by_seat(poison_seat)
             if not target or not target.alive:
                 return "毒杀目标无效"
-            self.s.witch_poison = poison_seat
-            self.s.witch_has_poison = False
-            self.s.add_log(f"女巫对 {poison_seat} 号使用了毒药。")
+            if self.s.witch_poison is None:
+                self.s.witch_poison = poison_seat
+                self.s.witch_has_poison = False
+                self.s.add_log(f"女巫对 {poison_seat} 号使用了毒药。")
         if not use_save and poison_seat is None:
             self.s.add_log("女巫选择不开药。")
-        self._resolve_night()
+        self.s.witch_acted = True
+        self._try_finish_witch_phase()
         return None
+
+    def _mech_needs_witch_action(self) -> bool:
+        return bool(
+            self._alive_mech()
+            and self._mech_skills_ready()
+            and self.s.mech_learned_role == Role.WITCH
+            and self.s.mech_poison_left
+            and not self.s.mech_witch_acted
+        )
+
+    def _real_witch_needs_action(self) -> bool:
+        witches = self.s.alive_by_role(Role.WITCH)
+        if not witches or self.s.witch_acted:
+            return False
+        return self.s.witch_has_save or self.s.witch_has_poison
+
+    def _try_finish_witch_phase(self) -> None:
+        if self._real_witch_needs_action() or self._mech_needs_witch_action():
+            return
+        self._resolve_night()
+
+    def _is_protected(self, seat: int) -> bool:
+        """有效守护（空守 -1 不算）。"""
+        for g in (self.s.guard_protect, self.s.mech_guard_protect):
+            if g is not None and g > 0 and g == seat:
+                return True
+        return False
 
     def _kill(self, seat: int, reason: str) -> None:
         p = self.s.player_by_seat(seat)
@@ -241,22 +606,45 @@ class GameEngine:
         self.s.add_log(f"{seat} 号（{p.name}）因{reason}出局，身份是{role_zh}。")
 
     def _resolve_night(self) -> None:
-        deaths: list[tuple[int, str]] = []
+        """夜间结算：狼刀 / 守卫 / 解药 / 同守同救 / 毒药。"""
+        death_reason: dict[int, str] = {}
         victim = self.s.night_victim
         saved = bool(self.s.witch_save)
-        if victim is not None and not saved:
-            deaths.append((victim, "狼人袭击"))
-        if self.s.witch_poison is not None:
-            deaths.append((self.s.witch_poison, "女巫毒药"))
+        guarded = victim is not None and self._is_protected(victim)
+
+        if victim is not None:
+            if saved and guarded:
+                # 同守同救：盾与解药落在同一刀口上 → 死亡
+                death_reason[victim] = "同守同救"
+                self.s.add_log(
+                    f"{victim} 号同时被守护与解救（同守同救），死亡。"
+                )
+            elif saved:
+                self.s.add_log(f"{victim} 号被解药救下。")
+            elif guarded:
+                self.s.add_log(f"{victim} 号被守护，抵御了袭击。")
+            else:
+                death_reason[victim] = "狼人袭击"
+
+        poison = self.s.witch_poison
+        if poison is not None:
+            # 毒药穿盾；若已因刀口死亡则保留原原因，否则记为毒药
+            if poison not in death_reason:
+                death_reason[poison] = "毒药"
+                # 若刀口被单独救/守住，但仍被毒，补充说明
+                if poison == victim and (saved or guarded) and not (
+                    saved and guarded
+                ):
+                    self.s.add_log(f"{poison} 号虽躲过刀口，仍死于毒药。")
 
         self.s.night_deaths = []
         hunter_trigger: int | None = None
-        for seat, reason in deaths:
+        for seat, reason in death_reason.items():
             p = self.s.player_by_seat(seat)
             if not p or not p.alive:
                 continue
-            # 猎人被刀可开枪；被毒不能开枪
-            if p.role == Role.HUNTER and reason == "狼人袭击":
+            # 猎人：刀死或同守同救可开枪；毒杀不可开枪
+            if self._can_shoot_as_hunter(p) and reason in ("狼人袭击", "同守同救"):
                 hunter_trigger = seat
             self._kill(seat, reason)
 
@@ -269,15 +657,266 @@ class GameEngine:
 
         if self._check_win():
             return
+        self._continue_after_deaths(
+            hunter_seat=hunter_trigger,
+            hunter_from="night",
+            default_next="day_flow",
+        )
 
-        if hunter_trigger is not None:
-            self.s.pending_hunter_seat = hunter_trigger
-            self.s.last_hunter_from = "night"
-            self.s.phase = "hunter_shot"
-            self.s.add_log(f"{hunter_trigger} 号猎人可以开枪。")
+    def _continue_after_deaths(
+        self,
+        *,
+        hunter_seat: int | None,
+        hunter_from: str | None,
+        default_next: str,
+    ) -> None:
+        """死亡后的链式流程：警长移交 → 猎人开枪 → 白天/夜晚。"""
+        if self._sheriff_needs_transfer():
+            self.s.after_sheriff_next = (
+                "hunter" if hunter_seat is not None else default_next
+            )
+            self.s.pending_hunter_after_sheriff = hunter_seat
+            self.s.last_hunter_from = hunter_from
+            self.s.phase = "sheriff_transfer"
+            self.s.add_log(
+                f"{self.s.sheriff_seat} 号警长出局，请移交或撕毁警徽。"
+            )
             return
+        if hunter_seat is not None:
+            self.s.pending_hunter_seat = hunter_seat
+            self.s.last_hunter_from = hunter_from
+            self.s.phase = "hunter_shot"
+            self.s.add_log(f"{hunter_seat} 号可以开枪。")
+            return
+        if default_next == "night":
+            self._begin_night()
+        else:
+            self._enter_day_flow()
 
+    def _sheriff_needs_transfer(self) -> bool:
+        if self.s.sheriff_seat is None:
+            return False
+        p = self.s.player_by_seat(self.s.sheriff_seat)
+        return p is not None and not p.alive
+
+    def _enter_day_flow(self) -> None:
+        """天亮后：首日先上警竞选，否则进入讨论。"""
+        if not self.s.sheriff_elected:
+            self.s.sheriff_votes.clear()
+            self.s.sheriff_run_choice.clear()
+            self.s.sheriff_candidates = []
+            self.s.sheriff_withdraw_choice.clear()
+            self.s.phase = "sheriff_run"
+            self.s.add_log("进入警长环节：请选择【上警】或【不上警】。")
+            return
         self.s.phase = "day_talk"
+        self.s.add_log("进入白天讨论。")
+
+    def ack_announce(self, sid: str) -> str | None:
+        if self.s.phase != "day_announce":
+            return "当前不是公布阶段"
+        if sid != self.s.host_sid:
+            return "只有房主可以确认昨夜结果"
+        self._enter_day_flow()
+        return None
+
+    def _candidate_seats(self) -> list[int]:
+        return list(self.s.sheriff_candidates)
+
+    def _is_candidate_seat(self, seat: int) -> bool:
+        return seat in self.s.sheriff_candidates
+
+    def sheriff_run(self, sid: str, run: bool) -> str | None:
+        """上警报名：run=True 上警，False 不上警（成为警下）。"""
+        if self.s.phase != "sheriff_run":
+            return "当前不是上警报名阶段"
+        me = self.s.player_by_sid(sid)
+        if not me or not me.alive:
+            return "只有存活玩家可以报名"
+        if sid in self.s.sheriff_run_choice:
+            return "你已经做过上警选择"
+        self.s.sheriff_run_choice[sid] = run
+        self.s.add_log(
+            f"{me.seat} 号选择了{'上警' if run else '不上警'}。"
+        )
+        alive = self.s.alive_players()
+        if all(p.sid in self.s.sheriff_run_choice for p in alive):
+            self._after_sheriff_run()
+        return None
+
+    def _after_sheriff_run(self) -> None:
+        cands = [
+            p.seat
+            for p in self.s.alive_players()
+            if self.s.sheriff_run_choice.get(p.sid) is True
+        ]
+        self.s.sheriff_candidates = cands
+        if not cands:
+            self.s.sheriff_elected = True
+            self.s.sheriff_seat = None
+            self.s.add_log("无人上警，本局无警长。")
+            self.s.phase = "day_talk"
+            self.s.add_log("进入白天讨论。")
+            return
+        self.s.sheriff_withdraw_choice.clear()
+        self.s.phase = "sheriff_withdraw"
+        seats = "、".join(str(x) for x in cands)
+        self.s.add_log(
+            f"上警玩家：{seats} 号。警上可选择【继续竞选】或【退水】；警下等待。"
+        )
+
+    def sheriff_withdraw(self, sid: str, withdraw: bool) -> str | None:
+        """警上退水：withdraw=True 退水，False 继续竞选。"""
+        if self.s.phase != "sheriff_withdraw":
+            return "当前不是退水阶段"
+        me = self.s.player_by_sid(sid)
+        if not me or not me.alive:
+            return "行动无效"
+        if me.seat not in self.s.sheriff_candidates:
+            return "只有警上玩家可以退水/确认竞选"
+        if sid in self.s.sheriff_withdraw_choice:
+            return "你已经做过退水选择"
+        self.s.sheriff_withdraw_choice[sid] = withdraw
+        if withdraw:
+            self.s.sheriff_candidates = [
+                s for s in self.s.sheriff_candidates if s != me.seat
+            ]
+            self.s.add_log(f"{me.seat} 号退水，不再竞选警长。")
+        else:
+            self.s.add_log(f"{me.seat} 号确认继续竞选。")
+
+        # 所有仍在警上的人（按报名时的警上）都要表态；已退水的也算表态过
+        original_cands = [
+            p
+            for p in self.s.alive_players()
+            if self.s.sheriff_run_choice.get(p.sid) is True
+        ]
+        if all(p.sid in self.s.sheriff_withdraw_choice for p in original_cands):
+            self._after_sheriff_withdraw()
+        return None
+
+    def _after_sheriff_withdraw(self) -> None:
+        cands = [s for s in self.s.sheriff_candidates]
+        if not cands:
+            self.s.sheriff_elected = True
+            self.s.sheriff_seat = None
+            self.s.add_log("全部退水，本局无警长。")
+            self.s.phase = "day_talk"
+            self.s.add_log("进入白天讨论。")
+            return
+        if len(cands) == 1:
+            seat = cands[0]
+            p = self.s.player_by_seat(seat)
+            self.s.sheriff_elected = True
+            self.s.sheriff_seat = seat
+            self.s.add_log(
+                f"仅剩 {seat} 号（{p.name if p else '?'}）在警上，直接当选警长（1.5票权）。"
+            )
+            self.s.phase = "day_talk"
+            self.s.add_log("进入白天讨论。")
+            return
+        self.s.sheriff_votes.clear()
+        self.s.phase = "sheriff_elect"
+        seats = "、".join(str(x) for x in cands)
+        self.s.add_log(
+            f"进入警下投票：候选人 {seats} 号。仅警下可投票，警上不可投票。"
+        )
+
+    def sheriff_vote(self, sid: str, target_seat: int) -> str | None:
+        """警下投票选警长。警上不可投票。"""
+        if self.s.phase != "sheriff_elect":
+            return "当前不是警下投票阶段"
+        me = self.s.player_by_sid(sid)
+        if not me or not me.alive:
+            return "只有存活的警下玩家可以投票"
+        if me.seat in self.s.sheriff_candidates:
+            return "警上玩家不能投票，只能等待结果（可先退水）"
+        if target_seat != 0:
+            if target_seat not in self.s.sheriff_candidates:
+                return "只能投票给仍在警上的候选人"
+            target = self.s.player_by_seat(target_seat)
+            if not target or not target.alive:
+                return "投票目标无效"
+        self.s.sheriff_votes[sid] = target_seat
+        # 只有警下需要投完
+        below = [
+            p
+            for p in self.s.alive_players()
+            if p.seat not in self.s.sheriff_candidates
+        ]
+        if not below:
+            # 极端情况：全员都在警上（理论上退水后不会进投票）
+            self._resolve_sheriff_election()
+            return None
+        if all(p.sid in self.s.sheriff_votes for p in below):
+            self._resolve_sheriff_election()
+        return None
+
+    def _resolve_sheriff_election(self) -> None:
+        counts: dict[int, int] = {}
+        for seat in self.s.sheriff_votes.values():
+            if seat == 0:
+                continue
+            if seat not in self.s.sheriff_candidates:
+                continue
+            counts[seat] = counts.get(seat, 0) + 1
+        self.s.sheriff_elected = True
+        if not counts:
+            self.s.sheriff_seat = None
+            self.s.add_log("警下全员弃权，本局无警长。")
+        else:
+            max_v = max(counts.values())
+            top = [s for s, c in counts.items() if c == max_v]
+            if len(top) > 1:
+                self.s.sheriff_seat = None
+                self.s.add_log(
+                    f"警长竞选平票（{'、'.join(map(str, top))}），警徽流失。"
+                )
+            else:
+                self.s.sheriff_seat = top[0]
+                p = self.s.player_by_seat(top[0])
+                name = p.name if p else "?"
+                self.s.add_log(
+                    f"{top[0]} 号（{name}）当选警长（投票权 1.5票）。"
+                )
+        self.s.sheriff_candidates = []
+        self.s.phase = "day_talk"
+        self.s.add_log("进入白天讨论。")
+
+    def sheriff_transfer(self, sid: str, target_seat: int | None) -> str | None:
+        if self.s.phase != "sheriff_transfer":
+            return "当前不是警徽移交阶段"
+        if self.s.sheriff_seat is None:
+            return "没有警徽可移交"
+        me = self.s.player_by_sid(sid)
+        if not me or me.seat != self.s.sheriff_seat:
+            return "只有出局的警长可以移交警徽"
+        if target_seat is None or target_seat == 0:
+            self.s.add_log(f"{me.seat} 号撕毁警徽。")
+            self.s.sheriff_seat = None
+        else:
+            target = self.s.player_by_seat(target_seat)
+            if not target or not target.alive:
+                return "移交目标无效"
+            if target.seat == me.seat:
+                return "不能移交给自己"
+            self.s.sheriff_seat = target.seat
+            self.s.add_log(
+                f"{me.seat} 号将警徽移交给 {target.seat} 号（{target.name}）。"
+            )
+        next_step = self.s.after_sheriff_next or "day_flow"
+        hunter = self.s.pending_hunter_after_sheriff
+        self.s.after_sheriff_next = None
+        self.s.pending_hunter_after_sheriff = None
+        if next_step == "hunter" and hunter is not None:
+            self.s.pending_hunter_seat = hunter
+            self.s.phase = "hunter_shot"
+            self.s.add_log(f"{hunter} 号可以开枪。")
+        elif next_step == "night":
+            self._begin_night()
+        else:
+            self._enter_day_flow()
+        return None
 
     def advance_to_vote(self, sid: str) -> str | None:
         if self.s.phase != "day_talk":
@@ -290,7 +929,6 @@ class GameEngine:
         return None
 
     def vote(self, sid: str, target_seat: int) -> str | None:
-        """target_seat=0 表示弃权。"""
         if self.s.phase != "day_vote":
             return "当前不是投票阶段"
         me = self.s.player_by_sid(sid)
@@ -303,18 +941,20 @@ class GameEngine:
             if target.sid == sid:
                 return "不能投自己"
         self.s.day_votes[sid] = target_seat
-
         alive = self.s.alive_players()
         if all(p.sid in self.s.day_votes for p in alive):
             self._resolve_vote()
         return None
 
     def _resolve_vote(self) -> None:
+        # 票权：普通 1.0，警长 1.5（用十分制：10 / 15）
         counts: dict[int, int] = {}
-        for seat in self.s.day_votes.values():
+        for sid, seat in self.s.day_votes.items():
             if seat == 0:
                 continue
-            counts[seat] = counts.get(seat, 0) + 1
+            voter = self.s.player_by_sid(sid)
+            weight = 15 if voter and voter.seat == self.s.sheriff_seat else 10
+            counts[seat] = counts.get(seat, 0) + weight
         if not counts:
             self.s.add_log("全员弃权，今日无人出局。")
             self._begin_night()
@@ -322,65 +962,76 @@ class GameEngine:
         max_v = max(counts.values())
         top = [s for s, c in counts.items() if c == max_v]
         if len(top) > 1:
-            self.s.add_log(f"平票（{ '、'.join(map(str, top)) }），今日无人出局。")
+            detail = "、".join(
+                f"{s}号({counts[s]/10:g}票)" for s in top
+            )
+            self.s.add_log(f"平票（{detail}），今日无人出局。")
             self._begin_night()
             return
         seat = top[0]
         p = self.s.player_by_seat(seat)
         assert p is not None
-        was_hunter = p.role == Role.HUNTER
+        can_shoot = self._can_shoot_as_hunter(p)
         p.alive = False
         role_zh = ROLE_NAME_ZH.get(p.role, "?") if p.role else "?"
-        self.s.add_log(f"{seat} 号（{p.name}）被放逐，身份是{role_zh}。")
-
+        self.s.add_log(
+            f"{seat} 号（{p.name}）被放逐（{counts[seat]/10:g}票），身份是{role_zh}。"
+        )
         if self._check_win():
             return
-        if was_hunter:
-            self.s.pending_hunter_seat = seat
-            self.s.last_hunter_from = "vote"
-            self.s.phase = "hunter_shot"
-            self.s.add_log(f"{seat} 号猎人可以开枪。")
-            return
-        self._begin_night()
+        self._continue_after_deaths(
+            hunter_seat=seat if can_shoot else None,
+            hunter_from="vote",
+            default_next="night",
+        )
 
     def hunter_shoot(self, sid: str, target_seat: int | None) -> str | None:
         if self.s.phase != "hunter_shot":
-            return "当前不是猎人开枪阶段"
+            return "当前不是开枪阶段"
         me = self.s.player_by_sid(sid)
         if not me or me.seat != self.s.pending_hunter_seat:
-            return "只有出局的猎人可以开枪"
+            return "只有出局的猎人（或学到猎人的机械狼）可以开枪"
         if target_seat is None or target_seat == 0:
-            self.s.add_log(f"{me.seat} 号猎人选择不开枪。")
+            self.s.add_log(f"{me.seat} 号选择不开枪。")
             self.s.pending_hunter_seat = None
             if self._check_win():
                 return None
-            if self.s.last_hunter_from == "night":
-                self.s.phase = "day_talk"
-            else:
-                self._begin_night()
+            self._after_hunter()
             return None
-
         target = self.s.player_by_seat(target_seat)
         if not target or not target.alive:
             return "开枪目标无效"
         target.alive = False
         role_zh = ROLE_NAME_ZH.get(target.role, "?") if target.role else "?"
         self.s.add_log(
-            f"猎人带走了 {target_seat} 号（{target.name}），身份是{role_zh}。"
+            f"开枪带走了 {target_seat} 号（{target.name}），身份是{role_zh}。"
         )
         self.s.pending_hunter_seat = None
+        # 若带走警长，需先交警徽
         if self._check_win():
             return None
+        if self._sheriff_needs_transfer():
+            self.s.after_sheriff_next = (
+                "day_flow" if self.s.last_hunter_from == "night" else "night"
+            )
+            self.s.phase = "sheriff_transfer"
+            self.s.add_log(
+                f"{self.s.sheriff_seat} 号警长被带走，请移交或撕毁警徽。"
+            )
+            return None
+        self._after_hunter()
+        return None
+
+    def _after_hunter(self) -> None:
         if self.s.last_hunter_from == "night":
-            self.s.phase = "day_talk"
+            self._enter_day_flow()
         else:
             self._begin_night()
-        return None
 
     def _check_win(self) -> bool:
         alive = self.s.alive_players()
-        wolves = [p for p in alive if p.role == Role.WEREWOLF]
-        humans = [p for p in alive if p.role != Role.WEREWOLF]
+        wolves = [p for p in alive if is_wolf_role(p.role)]
+        humans = [p for p in alive if not is_wolf_role(p.role)]
         if not wolves:
             self.s.winner = "好人阵营"
             self.s.phase = "ended"
@@ -399,7 +1050,7 @@ class GameEngine:
         players = []
         for p in self.s.players:
             show_role = reveal_all or (me is not None and p.sid == me.sid)
-            # 狼人互相可见身份
+            # 普通狼人互认；机械狼不与狼队互认
             if (
                 me
                 and me.role == Role.WEREWOLF
@@ -407,7 +1058,20 @@ class GameEngine:
                 and me.alive
             ):
                 show_role = True
-            players.append(p.public_dict(reveal_role=show_role))
+            data = p.public_dict(
+                reveal_role=show_role,
+                is_sheriff=(p.seat == self.s.sheriff_seat),
+            )
+            if self.s.phase in (
+                "sheriff_run",
+                "sheriff_withdraw",
+                "sheriff_elect",
+            ):
+                data["is_candidate"] = p.seat in self.s.sheriff_candidates or (
+                    self.s.phase == "sheriff_run"
+                    and self.s.sheriff_run_choice.get(p.sid) is True
+                )
+            players.append(data)
 
         private: dict[str, Any] = {}
         if me and me.role:
@@ -415,8 +1079,8 @@ class GameEngine:
             private["role_zh"] = ROLE_NAME_ZH[me.role]
             private["seat"] = me.seat
             private["alive"] = me.alive
-            if me.role == Role.SEER and self.s.seer_result and self.s.seer_check:
-                private["seer_last"] = {
+            if me.role in (Role.MEDIUM, Role.SEER) and self.s.seer_result and self.s.seer_check:
+                private["check_last"] = {
                     "seat": self.s.seer_check,
                     "result": self.s.seer_result,
                 }
@@ -428,17 +1092,30 @@ class GameEngine:
                     if self.s.phase == "night_witch"
                     else None,
                 }
+            if me.role == Role.GUARD:
+                private["guard"] = {
+                    "last_protect": self.s.last_guard_seat,
+                }
+            if me.role == Role.MECHANICAL_WOLF:
+                private["mech"] = {
+                    "learned": self.s.mech_learned,
+                    "learned_role": self.s.mech_learned_role.value
+                    if self.s.mech_learned_role
+                    else None,
+                    "learned_role_zh": ROLE_NAME_ZH[self.s.mech_learned_role]
+                    if self.s.mech_learned_role
+                    else None,
+                    "learned_seat": self.s.mech_learned_seat,
+                    "skills_ready": self._mech_skills_ready(),
+                    "has_knife": me in self._knife_actors()
+                    and self.s.phase == "night_werewolf",
+                    "has_hunter": self.s.mech_has_hunter,
+                    "poison_left": self.s.mech_poison_left,
+                    "note": getattr(me, "_mech_private_note", None),
+                }
             if me.role == Role.WEREWOLF and self.s.phase == "night_werewolf":
-                private["wolf_votes_done"] = sorted(
-                    {
-                        self.s.player_by_sid(ws).seat  # type: ignore[union-attr]
-                        for ws in self.s.wolf_votes
-                        if self.s.player_by_sid(ws)
-                    }
-                )
                 private["my_wolf_vote"] = self.s.wolf_votes.get(sid)
 
-        actions = self._available_actions(me)
         return {
             "room_code": self.s.room_code,
             "phase": self.s.phase,
@@ -448,10 +1125,13 @@ class GameEngine:
             "players": players,
             "log": list(self.s.log),
             "you": private,
-            "actions": actions,
+            "actions": self._available_actions(me),
             "is_host": sid == self.s.host_sid,
             "night_deaths": list(self.s.night_deaths),
             "pending_hunter_seat": self.s.pending_hunter_seat,
+            "sheriff_seat": self.s.sheriff_seat,
+            "sheriff_candidates": list(self.s.sheriff_candidates),
+            "board": "mech12" if len(self.s.players) == 12 else "standard",
         }
 
     def _available_actions(self, me: Player | None) -> dict[str, Any]:
@@ -460,48 +1140,451 @@ class GameEngine:
         phase = self.s.phase
         if phase == "lobby":
             return {"type": "lobby", "can_start": me.sid == self.s.host_sid}
-        if not me.alive and phase != "hunter_shot":
-            return {"type": "spectate"}
-        if phase == "night_werewolf" and me.role == Role.WEREWOLF and me.alive:
-            targets = [
-                p.seat
-                for p in self.s.alive_players()
-                if p.role != Role.WEREWOLF
-            ]
-            return {"type": "wolf_kill", "targets": targets}
-        if phase == "night_seer" and me.role == Role.SEER and me.alive:
-            targets = [p.seat for p in self.s.alive_players() if p.sid != me.sid]
-            return {"type": "seer_check", "targets": targets}
-        if phase == "night_witch" and me.role == Role.WITCH and me.alive:
+
+        # 出局警长仍可移交警徽
+        if phase == "sheriff_transfer" and me.seat == self.s.sheriff_seat:
             return {
-                "type": "witch_act",
-                "has_save": self.s.witch_has_save,
-                "has_poison": self.s.witch_has_poison,
-                "victim": self.s.night_victim,
-                "poison_targets": [
-                    p.seat for p in self.s.alive_players() if p.sid != me.sid
-                ],
+                "type": "sheriff_transfer",
+                "targets": [p.seat for p in self.s.alive_players()],
             }
-        if phase == "day_talk":
-            return {
-                "type": "day_talk",
-                "can_end_talk": me.sid == self.s.host_sid,
-            }
-        if phase == "day_vote" and me.alive:
-            return {
-                "type": "vote",
-                "targets": [p.seat for p in self.s.alive_players() if p.sid != me.sid],
-            }
+
         if phase == "hunter_shot" and me.seat == self.s.pending_hunter_seat:
             return {
                 "type": "hunter_shot",
                 "targets": [p.seat for p in self.s.alive_players()],
+            }
+
+        if not me.alive:
+            return {"type": "spectate"}
+
+        if phase == "sheriff_run" and me.alive:
+            if me.sid in self.s.sheriff_run_choice:
+                return {"type": "wait", "hint": "已报名，等待其他人"}
+            return {"type": "sheriff_run"}
+
+        if phase == "sheriff_withdraw" and me.alive:
+            if me.seat in self.s.sheriff_candidates:
+                if me.sid in self.s.sheriff_withdraw_choice:
+                    return {"type": "wait", "hint": "已表态，等待其他警上"}
+                return {
+                    "type": "sheriff_withdraw",
+                    "candidates": list(self.s.sheriff_candidates),
+                }
+            return {
+                "type": "wait",
+                "hint": "你是警下，等待警上决定是否退水",
+                "candidates": list(self.s.sheriff_candidates),
+            }
+
+        if phase == "sheriff_elect" and me.alive:
+            if me.seat in self.s.sheriff_candidates:
+                return {
+                    "type": "wait",
+                    "hint": "你在警上，不能投票，等待警下投票",
+                    "candidates": list(self.s.sheriff_candidates),
+                }
+            if me.sid in self.s.sheriff_votes:
+                return {"type": "wait", "hint": "已投票，等待其他警下"}
+            return {
+                "type": "sheriff_elect",
+                "targets": list(self.s.sheriff_candidates),
+                "candidates": list(self.s.sheriff_candidates),
+            }
+
+        if phase == "night_guard":
+            if me.role == Role.GUARD and me.alive:
+                banned = self.s.last_guard_seat
+                targets = [
+                    p.seat
+                    for p in self.s.alive_players()
+                    if p.seat != banned
+                ]
+                return {"type": "guard", "targets": targets, "can_skip": True}
+            if (
+                me.role == Role.MECHANICAL_WOLF
+                and self._mech_skills_ready()
+                and self.s.mech_learned_role == Role.GUARD
+                and me.alive
+            ):
+                banned = self.s.mech_last_guard_seat
+                targets = [
+                    p.seat for p in self.s.alive_players() if p.seat != banned
+                ]
+                return {"type": "guard", "targets": targets, "can_skip": True}
+
+        if phase == "night_werewolf" and me in self._knife_actors() and me.alive:
+            if me.role == Role.WEREWOLF:
+                targets = [
+                    p.seat
+                    for p in self.s.alive_players()
+                    if p.role != Role.WEREWOLF
+                ]
+            else:
+                targets = [p.seat for p in self.s.alive_players() if p.sid != me.sid]
+            return {"type": "wolf_kill", "targets": targets}
+
+        if phase == "night_mech_learn" and me.role == Role.MECHANICAL_WOLF and me.alive:
+            targets = [p.seat for p in self.s.alive_players() if p.sid != me.sid]
+            return {
+                "type": "mech_learn",
+                "targets": targets,
+                "must_learn": self.s.day == 1,
+            }
+
+        if phase == "night_medium" and me.alive:
+            if me.role == Role.MEDIUM or (
+                me.role == Role.MECHANICAL_WOLF
+                and self._mech_skills_ready()
+                and self.s.mech_learned_role == Role.MEDIUM
+            ):
+                targets = [p.seat for p in self.s.alive_players() if p.sid != me.sid]
+                return {"type": "medium_check", "targets": targets}
+
+        if phase == "night_seer" and me.role == Role.SEER and me.alive:
+            targets = [p.seat for p in self.s.alive_players() if p.sid != me.sid]
+            return {"type": "seer_check", "targets": targets}
+
+        if phase == "night_witch" and me.alive:
+            if me.role == Role.WITCH and not self.s.witch_acted:
+                return {
+                    "type": "witch_act",
+                    "has_save": self.s.witch_has_save,
+                    "has_poison": self.s.witch_has_poison,
+                    "victim": self.s.night_victim,
+                    "poison_targets": [
+                        p.seat for p in self.s.alive_players() if p.sid != me.sid
+                    ],
+                }
+            if (
+                me.role == Role.MECHANICAL_WOLF
+                and not self.s.mech_witch_acted
+                and self._mech_skills_ready()
+                and self.s.mech_learned_role == Role.WITCH
+                and self.s.mech_poison_left
+            ):
+                return {
+                    "type": "witch_act",
+                    "has_save": False,
+                    "has_poison": True,
+                    "victim": None,
+                    "poison_targets": [
+                        p.seat for p in self.s.alive_players() if p.sid != me.sid
+                    ],
+                    "mech_poison_only": True,
+                }
+
+        if phase == "day_talk":
+            return {"type": "day_talk", "can_end_talk": me.sid == self.s.host_sid}
+        if phase == "day_vote" and me.alive:
+            return {
+                "type": "vote",
+                "targets": [p.seat for p in self.s.alive_players() if p.sid != me.sid],
+                "is_sheriff": me.seat == self.s.sheriff_seat,
             }
         if phase == "day_announce":
             return {"type": "wait"}
         if phase == "ended":
             return {"type": "ended", "winner": self.s.winner}
         return {"type": "wait"}
+
+    def reset_to_lobby(self) -> None:
+        for p in self.s.players:
+            p.role = None
+            p.alive = True
+            p.ready = False
+            if hasattr(p, "_mech_private_note"):
+                delattr(p, "_mech_private_note")
+        self.s.phase = "lobby"
+        self.s.day = 0
+        self.s.winner = None
+        self.s.wolf_votes.clear()
+        self.s.seer_check = None
+        self.s.seer_result = None
+        self.s.witch_save = None
+        self.s.witch_poison = None
+        self.s.witch_has_save = True
+        self.s.witch_has_poison = True
+        self.s.night_victim = None
+        self.s.night_deaths = []
+        self.s.day_votes.clear()
+        self.s.pending_hunter_seat = None
+        self.s.last_hunter_from = None
+        self.s.guard_protect = None
+        self.s.last_guard_seat = None
+        self.s.mech_learned = False
+        self.s.mech_learned_role = None
+        self.s.mech_learned_seat = None
+        self.s.mech_skill_from_day = 0
+        self.s.mech_has_hunter = False
+        self.s.mech_poison_left = False
+        self.s.mech_guard_protect = None
+        self.s.mech_last_guard_seat = None
+        self.s.witch_acted = False
+        self.s.mech_witch_acted = False
+        self.s.medium_acted = False
+        self.s.sheriff_seat = None
+        self.s.sheriff_elected = False
+        self.s.sheriff_votes.clear()
+        self.s.sheriff_run_choice.clear()
+        self.s.sheriff_candidates = []
+        self.s.sheriff_withdraw_choice.clear()
+        self.s.after_sheriff_next = None
+        self.s.pending_hunter_after_sheriff = None
+        self.s.log = []
+        self.s.add_log("对局已重置，回到大厅。")
+
+    def fill_bots(self, target: int = 6) -> str | None:
+        if self.s.phase != "lobby":
+            return "只能在大厅补位"
+        if target < 6 or target > 12:
+            return "补位目标需在 6~12 人"
+        if len(self.s.players) >= target:
+            return f"当前已有 {len(self.s.players)} 人，无需补位"
+        used = {p.name for p in self.s.players}
+        added = 0
+        for name in BOT_NAMES:
+            if len(self.s.players) >= target:
+                break
+            if name in used:
+                continue
+            seat = len(self.s.players) + 1
+            self.s.players.append(
+                Player(sid=f"bot-{uuid4().hex[:8]}", name=name, seat=seat, is_bot=True)
+            )
+            used.add(name)
+            added += 1
+            self.s.add_log(f"机器人 {name} 加入（{seat} 号）。")
+        if added == 0:
+            return "没有可用的机器人昵称"
+        return None
+
+    def run_bots(self, max_steps: int = 50) -> None:
+        for _ in range(max_steps):
+            if not self._bot_step_once():
+                break
+
+    def _anyone_can_act(self, action_type: str) -> bool:
+        for p in self.s.alive_players():
+            if self._available_actions(p).get("type") == action_type:
+                return True
+        return False
+
+    def _bot_step_once(self) -> bool:
+        phase = self.s.phase
+        if phase in ("lobby", "ended", "day_talk", "day_announce"):
+            return False
+
+        # 防卡死：阶段里已无人可行动则自动推进
+        if phase == "night_witch" and not self._anyone_can_act("witch_act"):
+            self._resolve_night()
+            return True
+        if phase == "night_guard" and not self._anyone_can_act("guard"):
+            self._after_guard()
+            return True
+        if phase == "night_werewolf" and not self._anyone_can_act("wolf_kill"):
+            self.s.night_victim = None
+            self._after_wolves()
+            return True
+        if phase == "night_mech_learn" and not self._anyone_can_act("mech_learn"):
+            self._after_mech_learn()
+            return True
+        if phase == "night_medium" and not self._anyone_can_act("medium_check"):
+            self._after_check()
+            return True
+        if phase == "night_seer" and not self._anyone_can_act("seer_check"):
+            self._after_check()
+            return True
+        if phase == "sheriff_run" and not self._anyone_can_act("sheriff_run"):
+            self._after_sheriff_run()
+            return True
+        if phase == "sheriff_withdraw" and not self._anyone_can_act(
+            "sheriff_withdraw"
+        ):
+            self._after_sheriff_withdraw()
+            return True
+        if phase == "sheriff_elect" and not self._anyone_can_act("sheriff_elect"):
+            self._resolve_sheriff_election()
+            return True
+        if phase == "sheriff_transfer" and not self._anyone_can_act("sheriff_transfer"):
+            # 无人可交则撕毁
+            if self.s.sheriff_seat is not None:
+                self.s.add_log("警徽自动撕毁。")
+                self.s.sheriff_seat = None
+            nxt = self.s.after_sheriff_next or "day_flow"
+            hunter = self.s.pending_hunter_after_sheriff
+            self.s.after_sheriff_next = None
+            self.s.pending_hunter_after_sheriff = None
+            if nxt == "hunter" and hunter is not None:
+                self.s.pending_hunter_seat = hunter
+                self.s.phase = "hunter_shot"
+            elif nxt == "night":
+                self._begin_night()
+            else:
+                self._enter_day_flow()
+            return True
+
+        if phase == "sheriff_run":
+            acted = False
+            for p in self.s.alive_players():
+                if p.is_bot and p.sid not in self.s.sheriff_run_choice:
+                    # 约 35% 上警
+                    self.sheriff_run(p.sid, random.random() < 0.35)
+                    acted = True
+            return acted
+
+        if phase == "sheriff_withdraw":
+            acted = False
+            for p in self.s.alive_players():
+                if (
+                    p.is_bot
+                    and p.seat in self.s.sheriff_candidates
+                    and p.sid not in self.s.sheriff_withdraw_choice
+                ):
+                    # 约 25% 退水
+                    self.sheriff_withdraw(p.sid, random.random() < 0.25)
+                    acted = True
+            return acted
+
+        if phase == "sheriff_elect":
+            acted = False
+            for p in self.s.alive_players():
+                if (
+                    p.is_bot
+                    and p.seat not in self.s.sheriff_candidates
+                    and p.sid not in self.s.sheriff_votes
+                ):
+                    targets = list(self.s.sheriff_candidates)
+                    choice = random.choice(targets + [0]) if targets else 0
+                    self.sheriff_vote(p.sid, choice)
+                    acted = True
+            return acted
+
+        if phase == "sheriff_transfer":
+            for p in self.s.players:
+                if p.seat != self.s.sheriff_seat or not p.is_bot:
+                    continue
+                alive = [x.seat for x in self.s.alive_players()]
+                if alive and random.random() < 0.7:
+                    self.sheriff_transfer(p.sid, random.choice(alive))
+                else:
+                    self.sheriff_transfer(p.sid, None)
+                return True
+            return False
+
+        if phase == "night_guard":
+            acted = False
+            for p in self.s.alive_players():
+                if not p.is_bot:
+                    continue
+                acts = self._available_actions(p)
+                if acts.get("type") != "guard":
+                    continue
+                targets = acts.get("targets") or []
+                if targets:
+                    self.guard_protect(p.sid, random.choice(targets))
+                else:
+                    self.guard_skip(p.sid)
+                acted = True
+            return acted
+
+        if phase == "night_werewolf":
+            acted = False
+            for w in self._knife_actors():
+                if w.is_bot and w.sid not in self.s.wolf_votes:
+                    acts = self._available_actions(w)
+                    targets = acts.get("targets") or []
+                    if targets:
+                        self.wolf_kill(w.sid, random.choice(targets))
+                        acted = True
+            return acted
+
+        if phase == "night_mech_learn":
+            for p in self._alive_mech():
+                if p.is_bot and not self.s.mech_learned:
+                    others = [x for x in self.s.alive_players() if x.sid != p.sid]
+                    # 第一夜强制学习；之后 70% 学习
+                    must = self.s.day == 1
+                    if others and (must or random.random() < 0.7):
+                        self.mech_learn(p.sid, random.choice(others).seat)
+                    else:
+                        self.mech_learn(p.sid, None)
+                    return True
+            return False
+
+        if phase == "night_medium":
+            for p in self.s.alive_players():
+                if not p.is_bot:
+                    continue
+                acts = self._available_actions(p)
+                if acts.get("type") == "medium_check":
+                    targets = acts.get("targets") or []
+                    if targets:
+                        self.medium_check(p.sid, random.choice(targets))
+                        return True
+            return False
+
+        if phase == "night_seer":
+            for p in self.s.alive_by_role(Role.SEER):
+                if p.is_bot:
+                    others = [x for x in self.s.alive_players() if x.sid != p.sid]
+                    if others:
+                        self.seer_check(p.sid, random.choice(others).seat)
+                        return True
+            return False
+
+        if phase == "night_witch":
+            for p in self.s.alive_players():
+                if not p.is_bot:
+                    continue
+                acts = self._available_actions(p)
+                if acts.get("type") != "witch_act":
+                    continue
+                if acts.get("mech_poison_only"):
+                    if random.random() < 0.2 and acts.get("poison_targets"):
+                        self.witch_act(
+                            p.sid, poison_seat=random.choice(acts["poison_targets"])
+                        )
+                    else:
+                        self.witch_act(p.sid)
+                    return True
+                use_save = False
+                poison = None
+                if (
+                    acts.get("has_save")
+                    and acts.get("victim") is not None
+                    and acts["victim"] != p.seat
+                    and random.random() < 0.55
+                ):
+                    use_save = True
+                elif acts.get("has_poison") and random.random() < 0.12:
+                    pts = acts.get("poison_targets") or []
+                    if pts:
+                        poison = random.choice(pts)
+                self.witch_act(p.sid, use_save=use_save, poison_seat=poison)
+                return True
+            return False
+
+        if phase == "day_vote":
+            acted = False
+            for p in self.s.alive_players():
+                if p.is_bot and p.sid not in self.s.day_votes:
+                    others = [x.seat for x in self.s.alive_players() if x.sid != p.sid]
+                    self.vote(p.sid, random.choice(others + [0]))
+                    acted = True
+            return acted
+
+        if phase == "hunter_shot" and self.s.pending_hunter_seat is not None:
+            hunter = self.s.player_by_seat(self.s.pending_hunter_seat)
+            if hunter and hunter.is_bot:
+                targets = [p.seat for p in self.s.alive_players()]
+                if targets and random.random() < 0.7:
+                    self.hunter_shoot(hunter.sid, random.choice(targets))
+                else:
+                    self.hunter_shoot(hunter.sid, None)
+                return True
+            return False
+
+        return False
 
 
 class RoomManager:
@@ -528,8 +1611,8 @@ class RoomManager:
             return None, "房间不存在"
         if state.phase != "lobby":
             return None, "游戏已开始，无法加入"
-        if len(state.players) >= 9:
-            return None, "房间已满（最多 9 人）"
+        if len(state.players) >= 12:
+            return None, "房间已满（最多 12 人）"
         if any(p.name == name for p in state.players):
             return None, "昵称已被占用"
         seat = len(state.players) + 1
@@ -543,32 +1626,34 @@ class RoomManager:
             return None
         for p in state.players:
             if p.name == name:
-                # 若是房主，更新 host
                 if p.sid == state.host_sid:
                     state.host_sid = new_sid
                 p.sid = new_sid
                 return state
         return None
 
-    def leave(self, sid: str) -> GameState | None:
+    def leave(self, sid: str, *, force: bool = False) -> GameState | None:
         for code, state in list(self.rooms.items()):
             player = state.player_by_sid(sid)
             if not player:
                 continue
-            if state.phase == "lobby":
+            if state.phase == "lobby" or force:
+                if player.is_bot and not force:
+                    return state
                 state.players = [p for p in state.players if p.sid != sid]
-                # 重排座位
+                humans = [p for p in state.players if not p.is_bot]
+                if not humans:
+                    del self.rooms[code]
+                    return None
                 for i, p in enumerate(state.players, start=1):
                     p.seat = i
                 state.add_log(f"{player.name} 离开了房间。")
-                if not state.players:
-                    del self.rooms[code]
-                    return None
                 if state.host_sid == sid:
-                    state.host_sid = state.players[0].sid
-                    state.add_log(f"{state.players[0].name} 成为新房主。")
+                    state.host_sid = humans[0].sid
+                    state.add_log(f"{humans[0].name} 成为新房主。")
+                if force and state.phase != "lobby":
+                    GameEngine(state).reset_to_lobby()
                 return state
-            # 游戏中仅标记离线，不删人
             state.add_log(f"{player.name} 暂时断开连接。")
             return state
         return None
