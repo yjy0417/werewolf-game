@@ -14,24 +14,47 @@
   const timelineEl = document.getElementById("timeline");
   const connDot = document.getElementById("conn-dot");
   const connText = document.getElementById("conn-text");
+  const roleModal = document.getElementById("role-modal");
+  const roleTitle = document.getElementById("role-modal-title");
+  const roleDesc = document.getElementById("role-modal-desc");
 
   let myName = localStorage.getItem("ww_name") || "";
   let roomCode = localStorage.getItem("ww_room") || "";
   let lastState = null;
   let bannerTimer = null;
+  let roleRevealShown = false;
+  let lastPhase = null;
+
+  const ROLE_HELP = {
+    werewolf: "普通狼人：与狼同伴互认，夜晚共同出刀。不知道机械狼是谁。",
+    mechanical_wolf: "与狼队不见面。第一夜必须学习一次他人身份并获得技能；普通狼全灭后才有狼刀；不能自爆。",
+    villager: "平民：没有夜间技能，靠发言投票。",
+    medium: "通灵师：每晚查验真实身份。未学习的机械狼显示为「狼人」，已学习则显示其学习后的身份。",
+    seer: "预言家：每晚查验阵营（狼人/好人）。",
+    witch: "女巫：解药与毒药各一瓶，同晚只能用一瓶；首夜不能自救。若与守卫同守同救同一刀口，对方仍会死。",
+    hunter: "猎人：被刀或同守同救可开枪；被毒不能开枪。",
+    guard: "守卫：每晚守护一人，不能连续两晚守同一人；可挡狼刀。若与女巫解药同守同救，刀口仍死亡。",
+  };
 
   if (myName) nameInput.value = myName;
   if (roomCode) roomInput.value = roomCode;
 
   const PHASE_STEPS = [
     { key: "lobby", label: "大厅" },
-    { key: "night_werewolf", label: "狼人" },
-    { key: "night_seer", label: "预言家" },
+    { key: "night_guard", label: "守卫" },
+    { key: "night_werewolf", label: "狼刀" },
+    { key: "night_mech_learn", label: "学习" },
+    { key: "night_medium", label: "通灵" },
+    { key: "night_seer", label: "预言" },
     { key: "night_witch", label: "女巫" },
     { key: "day_announce", label: "天亮" },
+    { key: "sheriff_run", label: "上警" },
+    { key: "sheriff_withdraw", label: "退水" },
+    { key: "sheriff_elect", label: "警下票" },
+    { key: "sheriff_transfer", label: "交徽" },
     { key: "day_talk", label: "讨论" },
     { key: "day_vote", label: "投票" },
-    { key: "hunter_shot", label: "猎人" },
+    { key: "hunter_shot", label: "开枪" },
     { key: "ended", label: "结束" },
   ];
 
@@ -67,6 +90,20 @@
     logEl.textContent = "";
   };
 
+  document.getElementById("btn-leave").onclick = () => {
+    if (!confirm("确定退出房间？")) return;
+    socket.emit("leave_room");
+  };
+
+  document.getElementById("btn-restart").onclick = () => {
+    if (!confirm("确定重新开局？将回到大厅并保留当前玩家/机器人。")) return;
+    socket.emit("restart_game");
+  };
+
+  document.getElementById("role-modal-close").onclick = () => {
+    roleModal.classList.add("hidden");
+  };
+
   nameInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") document.getElementById("btn-create").click();
   });
@@ -89,18 +126,60 @@
     flash(`已进入房间 ${roomCode}`, false);
   });
 
+  socket.on("left", () => {
+    localStorage.removeItem("ww_room");
+    roomCode = "";
+    roleRevealShown = false;
+    lastPhase = null;
+    game.classList.add("hidden");
+    gate.classList.remove("hidden");
+    flash("已退出房间", false);
+  });
+
+  socket.on("game_reset", () => {
+    roleRevealShown = false;
+    flash("已重新开局，回到大厅", false);
+  });
+
   socket.on("error", (data) => flash(data.message || "出错了", true));
 
   socket.on("private", (data) => {
     if (data.seer_result) {
-      flash(`查验结果：${data.target} 号是【${data.seer_result}】`, false, 5000);
+      flash(`查验结果：${data.target} 号身份是【${data.seer_result}】`, false, 6000);
+    }
+    if (data.mech_learn) {
+      const m = data.mech_learn;
+      roleTitle.textContent = `学到了：${m.role_zh}`;
+      roleDesc.textContent =
+        `你学习了 ${m.seat} 号（${m.name}）。\n真实身份：【${m.role_zh}】\n技能：${m.skill_when}`;
+      roleModal.classList.remove("hidden");
+      flash(m.note || `学习成功：${m.seat} 号是【${m.role_zh}】`, false, 8000);
     }
   });
 
   socket.on("state", (state) => {
     lastState = state;
+    maybeShowRole(state);
+    lastPhase = state.phase;
     render(state);
   });
+
+  function maybeShowRole(state) {
+    const leftLobby = lastPhase === "lobby" && state.phase !== "lobby";
+    if (leftLobby) roleRevealShown = false;
+    if (state.phase === "lobby") {
+      roleRevealShown = false;
+      return;
+    }
+    if (!roleRevealShown && state.you?.role_zh) {
+      roleRevealShown = true;
+      roleTitle.textContent = state.you.role_zh;
+      roleDesc.textContent =
+        `你是 ${state.you.seat} 号 · ${state.you.role_zh}。` +
+        (ROLE_HELP[state.you.role] || "");
+      roleModal.classList.remove("hidden");
+    }
+  }
 
   function setConn(ok) {
     connDot.classList.toggle("off", !ok);
@@ -108,21 +187,16 @@
   }
 
   function flash(msg, isErr = false, ms = 2800) {
-    const onGate = !game.classList.contains("hidden") === false;
     if (gate && !gate.classList.contains("hidden")) {
       gateToast.textContent = msg;
       gateToast.className = "toast" + (isErr ? " err" : "");
     }
     toastEl.textContent = msg;
     toastEl.className = "toast" + (isErr ? " err" : "");
-
     banner.textContent = msg;
     banner.className = "banner " + (isErr ? "err" : "ok");
     clearTimeout(bannerTimer);
     bannerTimer = setTimeout(() => banner.classList.add("hidden"), ms);
-
-    // silence unused
-    void onGate;
   }
 
   function render(state) {
@@ -130,13 +204,25 @@
     document.getElementById("meta-phase").textContent = state.phase_zh;
     document.getElementById("meta-day").textContent = state.day || "-";
 
-    const roleText = state.you?.role_zh
+    let roleText = state.you?.role_zh
       ? `${state.you.seat} 号 · ${state.you.role_zh}${state.you.alive === false ? "（出局）" : ""}`
       : "未发牌";
+    if (state.you?.role === "mechanical_wolf" && state.you?.mech?.learned) {
+      const m = state.you.mech;
+      roleText += `｜已学 ${m.learned_seat} 号=${m.learned_role_zh}`;
+      if (!m.skills_ready && m.learned_role !== "hunter" && m.learned_role !== "villager") {
+        roleText += "（次夜生效）";
+      }
+    }
     document.getElementById("meta-role").textContent = roleText;
 
     const alive = (state.players || []).filter((p) => p.alive).length;
     document.getElementById("alive-count").textContent = `存活 ${alive}/${state.players.length}`;
+
+    // 非房主隐藏重开按钮语义：仍显示，点了会报错；更好是禁用
+    const restartBtn = document.getElementById("btn-restart");
+    restartBtn.disabled = !state.is_host;
+    restartBtn.title = state.is_host ? "回到大厅并保留座位" : "仅房主可重新开局";
 
     renderTimeline(state.phase);
     renderSeats(state);
@@ -167,6 +253,9 @@
       div.style.animationDelay = `${i * 0.03}s`;
       if (!p.alive) div.classList.add("dead");
       if (p.role === "werewolf") div.classList.add("wolf");
+      if (p.is_bot) div.classList.add("bot");
+      if (p.is_sheriff) div.classList.add("sheriff");
+      if (p.is_candidate) div.classList.add("candidate");
       if (mySeat && p.seat === mySeat) div.classList.add("me");
 
       const status = !p.alive
@@ -174,12 +263,19 @@
         : p.role_zh
           ? p.role_zh
           : "存活";
+      const extra = [];
+      if (p.is_sheriff) extra.push("警徽");
+      if (p.is_candidate) extra.push("警上");
+      const badges = [];
+      if (mySeat && p.seat === mySeat) badges.push('<span class="badge">我</span>');
+      if (p.is_sheriff) badges.push('<span class="badge sheriff-badge">警长</span>');
+      if (p.is_candidate) badges.push('<span class="badge candidate-badge">警上</span>');
 
       div.innerHTML = `
         <div class="num">${p.seat} 号座位</div>
         <div class="name">${escapeHtml(p.name)}</div>
-        <div class="tag">${status}</div>
-        ${mySeat && p.seat === mySeat ? '<span class="badge">我</span>' : ""}
+        <div class="tag">${status}${extra.length ? " · " + extra.join(" · ") : ""}</div>
+        ${badges.join("")}
       `;
       seatsEl.appendChild(div);
     });
@@ -195,33 +291,100 @@
     const box = document.createElement("div");
     box.className = "actions-box";
     const hint = document.getElementById("turn-hint");
-
     const setHint = (text) => {
       hint.textContent = text || "";
     };
 
+    if (state.you?.role === "mechanical_wolf" && state.you?.mech?.learned) {
+      const m = state.you.mech;
+      const ban = document.createElement("div");
+      ban.className = "mech-banner";
+      ban.textContent =
+        m.note ||
+        `已学习 ${m.learned_seat} 号 → 【${m.learned_role_zh}】` +
+          (m.skills_ready ? "（技能已生效）" : "（技能次夜生效）");
+      box.appendChild(ban);
+    } else if (state.you?.role === "mechanical_wolf" && state.you?.mech && !state.you.mech.learned) {
+      const ban = document.createElement("div");
+      ban.className = "mech-banner";
+      ban.textContent = "你尚未学习（第一夜必须学）。与狼队不见面；小狼全灭后你才有狼刀。";
+      box.appendChild(ban);
+    }
+
     if (state.phase === "lobby") {
       setHint("等待开局");
       box.appendChild(title("大厅准备中"));
-      box.appendChild(desc(`当前 ${state.players.length} / 9 人，满 6 人即可开局。`));
+      box.appendChild(desc(`当前 ${state.players.length} / 12 人，满 6 人即可开局。`));
       if (state.is_host) {
+        if (state.players.length < 6) {
+          const fill = document.createElement("button");
+          fill.textContent = `补机器人到 6 人（还差 ${6 - state.players.length}）`;
+          fill.onclick = () => socket.emit("fill_bots", { target: 6 });
+          box.appendChild(fill);
+        }
+        if (state.players.length < 12) {
+          const fill12 = document.createElement("button");
+          fill12.className = state.players.length < 6 ? "ghost" : "";
+          fill12.textContent = `补机器人到 12 人（还差 ${12 - state.players.length}）`;
+          fill12.onclick = () => socket.emit("fill_bots", { target: 12 });
+          box.appendChild(fill12);
+        }
         const btn = document.createElement("button");
         btn.textContent = "开始游戏";
         btn.disabled = state.players.length < 6;
         btn.onclick = () => socket.emit("start_game");
         box.appendChild(btn);
-        if (state.players.length < 6) {
-          box.appendChild(desc(`还差 ${6 - state.players.length} 人。把房间号发给队友吧。`));
-        }
       } else {
-        box.appendChild(desc("等待房主开始游戏…"));
+        box.appendChild(desc("等待房主补位/开始游戏…"));
+      }
+    } else if (a.type === "guard") {
+      setHint("轮到你了");
+      box.appendChild(title("守卫守护"));
+      box.appendChild(desc("选择守护对象（不能连续两晚守同一人）。可挡狼刀；若与女巫解药同守同救，刀口仍死亡。"));
+      box.appendChild(targetButtons(state, a.targets, (seat) => {
+        socket.emit("action", { kind: "guard", target: seat });
+      }));
+      if (a.can_skip) {
+        const skip = document.createElement("button");
+        skip.className = "ghost";
+        skip.textContent = "空守";
+        skip.onclick = () => socket.emit("action", { kind: "guard_skip" });
+        box.appendChild(skip);
       }
     } else if (a.type === "wolf_kill") {
       setHint("轮到你了");
-      box.appendChild(title("狼人袭击"));
-      box.appendChild(desc("选择今晚要刀的好人。狼人需全员投完才进入下一阶段。"));
+      box.appendChild(title("狼刀出击"));
+      box.appendChild(desc("普通狼互认；机械狼不在狼队视野中。小狼全灭后机械狼才有刀。"));
       box.appendChild(targetButtons(state, a.targets, (seat) => {
         socket.emit("action", { kind: "wolf_kill", target: seat });
+      }));
+    } else if (a.type === "mech_learn") {
+      setHint("轮到你了");
+      box.appendChild(title("机械狼 · 学习"));
+      const must = !!a.must_learn;
+      box.appendChild(
+        desc(
+          must
+            ? "第一夜必须学习：点选一名玩家，立刻得知其真实身份并获得对应技能（猎人当晚可用，其余多在次夜生效）。"
+            : "点选一名玩家：立刻得知其真实身份，并获得对应技能（猎人当晚可用，其余多在次夜生效）。也可本夜不学。"
+        )
+      );
+      box.appendChild(targetButtons(state, a.targets, (seat) => {
+        socket.emit("action", { kind: "mech_learn", target: seat });
+      }));
+      if (!must) {
+        const skip = document.createElement("button");
+        skip.className = "ghost";
+        skip.textContent = "本夜不学";
+        skip.onclick = () => socket.emit("action", { kind: "mech_learn", target: "skip" });
+        box.appendChild(skip);
+      }
+    } else if (a.type === "medium_check") {
+      setHint("轮到你了");
+      box.appendChild(title("通灵师查验"));
+      box.appendChild(desc("查验真实身份。未学习机械狼显示「狼人」；已学习则显示其伪装身份。"));
+      box.appendChild(targetButtons(state, a.targets, (seat) => {
+        socket.emit("action", { kind: "medium_check", target: seat });
       }));
     } else if (a.type === "seer_check") {
       setHint("轮到你了");
@@ -232,11 +395,19 @@
       }));
     } else if (a.type === "witch_act") {
       setHint("轮到你了");
-      box.appendChild(title("女巫用药"));
-      box.appendChild(desc("同一晚只能使用一瓶药。"));
+      box.appendChild(title(a.mech_poison_only ? "机械狼 · 毒药" : "女巫用药"));
+      box.appendChild(desc(
+        a.mech_poison_only
+          ? "你学到了女巫：仅有一瓶毒药。"
+          : "同一晚只能一瓶药。首夜不可自救。若你救的人同时被守卫守护（同守同救），对方仍会死。"
+      ));
       if (a.has_save && a.victim != null) {
         const saveBtn = document.createElement("button");
-        saveBtn.textContent = `救 ${a.victim} 号 ${nameOf(state, a.victim)}（解药）`;
+        const selfSaveBan = state.day === 1 && state.you?.seat === a.victim;
+        saveBtn.textContent = selfSaveBan
+          ? `救 ${a.victim} 号（首夜不能自救）`
+          : `救 ${a.victim} 号 ${nameOf(state, a.victim)}（解药）`;
+        saveBtn.disabled = selfSaveBan;
         saveBtn.onclick = () => socket.emit("action", { kind: "witch_act", use_save: true });
         box.appendChild(saveBtn);
       } else if (!a.has_save) {
@@ -269,13 +440,67 @@
         : "昨夜平安夜";
       box.appendChild(desc(deaths));
       const btn = document.createElement("button");
-      btn.textContent = "进入白天讨论";
+      btn.textContent = "确认并继续（首日将竞选警长）";
       btn.onclick = () => socket.emit("action", { kind: "ack_announce" });
       box.appendChild(btn);
+    } else if (a.type === "sheriff_run") {
+      setHint("上警报名");
+      box.appendChild(title("是否上警？"));
+      box.appendChild(desc("上警＝成为候选人（之后可退水，但不能参与警下投票）。不上警＝警下，稍后给警上投票。"));
+      const up = document.createElement("button");
+      up.textContent = "上警（竞选）";
+      up.onclick = () => socket.emit("action", { kind: "sheriff_run", run: true });
+      box.appendChild(up);
+      const down = document.createElement("button");
+      down.className = "ghost";
+      down.textContent = "不上警（警下）";
+      down.onclick = () => socket.emit("action", { kind: "sheriff_run", run: false });
+      box.appendChild(down);
+    } else if (a.type === "sheriff_withdraw") {
+      setHint("警上决策");
+      box.appendChild(title("继续竞选还是退水？"));
+      box.appendChild(desc(
+        `当前警上：${(a.candidates || state.sheriff_candidates || []).join("、") || "无"} 号。退水＝放弃竞选，之后可参与警下投票；继续竞选则不能投票。`
+      ));
+      const stay = document.createElement("button");
+      stay.textContent = "继续竞选（留在警上）";
+      stay.onclick = () => socket.emit("action", { kind: "sheriff_withdraw", withdraw: false });
+      box.appendChild(stay);
+      const wd = document.createElement("button");
+      wd.className = "ghost";
+      wd.textContent = "退水（放弃竞选）";
+      wd.onclick = () => socket.emit("action", { kind: "sheriff_withdraw", withdraw: true });
+      box.appendChild(wd);
+    } else if (a.type === "sheriff_elect") {
+      setHint("警下投票");
+      box.appendChild(title("警下投票选警长"));
+      box.appendChild(desc(
+        `你是警下，请在候选人中选择。候选人：${(a.targets || []).join("、")} 号。警上不可投票。平票/全弃权则无警长。`
+      ));
+      box.appendChild(targetButtons(state, a.targets, (seat) => {
+        socket.emit("action", { kind: "sheriff_elect", target: seat });
+      }));
+      const skip = document.createElement("button");
+      skip.className = "ghost";
+      skip.textContent = "弃权";
+      skip.onclick = () => socket.emit("action", { kind: "sheriff_elect", target: 0 });
+      box.appendChild(skip);
+    } else if (a.type === "sheriff_transfer") {
+      setHint("移交警徽");
+      box.appendChild(title("警徽移交"));
+      box.appendChild(desc("你已出局。可将警徽交给一名存活玩家，或撕毁警徽。"));
+      box.appendChild(targetButtons(state, a.targets, (seat) => {
+        socket.emit("action", { kind: "sheriff_transfer", target: seat });
+      }));
+      const tear = document.createElement("button");
+      tear.className = "ghost";
+      tear.textContent = "撕毁警徽";
+      tear.onclick = () => socket.emit("action", { kind: "sheriff_transfer", target: "tear" });
+      box.appendChild(tear);
     } else if (a.type === "day_talk") {
       setHint(state.is_host ? "房主可推进" : "讨论中");
       box.appendChild(title("白天讨论"));
-      box.appendChild(desc("请当面或语音讨论。房主确认后进入投票。"));
+      box.appendChild(desc("可当面讨论。房主确认后进入投票。"));
       if (a.can_end_talk) {
         const btn = document.createElement("button");
         btn.textContent = "结束讨论，开始投票";
@@ -285,7 +510,11 @@
     } else if (a.type === "vote") {
       setHint("轮到你了");
       box.appendChild(title("投票放逐"));
-      box.appendChild(desc("票数最高且唯一者出局；平票或全弃权则无人出局。"));
+      box.appendChild(desc(
+        a.is_sheriff
+          ? "你是警长，本票计 1.5 票。票数最高且唯一者出局。"
+          : "票数最高且唯一者出局；警长票权 1.5。"
+      ));
       box.appendChild(targetButtons(state, a.targets, (seat) => {
         socket.emit("action", { kind: "vote", target: seat });
       }));
@@ -297,7 +526,7 @@
     } else if (a.type === "hunter_shot") {
       setHint("轮到你了");
       box.appendChild(title("猎人开枪"));
-      box.appendChild(desc("你可以带走一名存活玩家，也可以选择不开枪。"));
+      box.appendChild(desc("你可以带走一名存活玩家，也可以不开枪。"));
       box.appendChild(targetButtons(state, a.targets, (seat) => {
         socket.emit("action", { kind: "hunter_shot", target: seat });
       }, true));
@@ -309,14 +538,27 @@
     } else if (a.type === "ended") {
       setHint("终局");
       box.appendChild(title(`游戏结束 · ${a.winner || state.winner}`));
-      box.appendChild(desc("刷新页面可重新开房。"));
+      box.appendChild(desc("可点右上角「重新开局」再来一局。"));
+      if (state.is_host) {
+        const btn = document.createElement("button");
+        btn.textContent = "重新开局";
+        btn.onclick = () => socket.emit("restart_game");
+        box.appendChild(btn);
+      }
     } else if (a.type === "spectate") {
       setHint("观战");
       box.appendChild(title("你已出局"));
       box.appendChild(desc("可以继续观看战报与座位变化。"));
+    } else if (a.type === "wait") {
+      setHint("等待中");
+      box.appendChild(title("请等待"));
+      box.appendChild(desc(a.hint || "当前阶段请等待其他玩家行动。"));
+      if (a.candidates && a.candidates.length) {
+        box.appendChild(desc(`当前警上：${a.candidates.join("、")} 号`));
+      }
     } else {
       setHint("等待中");
-      box.appendChild(title("等待其他玩家"));
+      box.appendChild(title("等待其他玩家 / 机器人"));
       box.appendChild(desc("当前阶段轮到其他角色行动，请稍候。"));
     }
 
@@ -360,6 +602,5 @@
       .replaceAll('"', "&quot;");
   }
 
-  // keep lastState referenced for future extensions
   void lastState;
 })();

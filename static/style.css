@@ -427,6 +427,88 @@ h2 {
   border-color: color-mix(in srgb, var(--good) 50%, var(--line));
 }
 
+.toolbar {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  margin-bottom: 10px;
+}
+
+.seat.sheriff {
+  border-color: color-mix(in srgb, var(--moon) 55%, var(--line));
+  box-shadow: inset 0 0 0 1px rgba(214, 200, 154, 0.25);
+}
+.seat.candidate {
+  border-color: color-mix(in srgb, var(--accent-2) 45%, var(--line));
+}
+.badge.sheriff-badge {
+  right: auto;
+  left: 10px;
+  background: rgba(214, 200, 154, 0.2);
+  color: var(--moon);
+}
+.badge.candidate-badge {
+  top: 28px;
+  right: 10px;
+  background: rgba(126, 182, 255, 0.18);
+  color: var(--you);
+}
+.seat.bot {
+  border-style: dashed;
+}
+.seat.bot .tag::after {
+  content: " · 机器人";
+}
+
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(5, 10, 8, 0.72);
+  backdrop-filter: blur(6px);
+  animation: rise 0.25s ease both;
+}
+.modal-card {
+  width: min(420px, 100%);
+  padding: 28px 24px;
+  border-radius: 20px;
+  border: 1px solid color-mix(in srgb, var(--moon) 35%, var(--line));
+  background: linear-gradient(180deg, #1a2620, #101814);
+  box-shadow: var(--shadow);
+  text-align: center;
+}
+.modal-kicker {
+  margin: 0 0 8px;
+  color: var(--moon);
+  letter-spacing: 0.16em;
+  font-size: 0.78rem;
+}
+.modal-card h2 {
+  margin: 0 0 12px;
+  font-family: var(--font-display);
+  font-size: 1.8rem;
+  color: var(--text);
+}
+.modal-desc {
+  margin: 0 0 20px;
+  color: var(--muted);
+  line-height: 1.6;
+  white-space: pre-line;
+}
+.mech-banner {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--wolf) 45%, var(--line));
+  background: rgba(209, 104, 104, 0.12);
+  color: #f0c4c4;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+.modal-card button { width: 100%; }
+
 @media (max-width: 860px) {
   .gate-grid,
   .board,

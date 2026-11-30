@@ -1,0 +1,132 @@
+"""夜间关键规则单测：同守同救、首夜不能自救、机械狼首夜必学。"""
+
+from game.engine import GameEngine, GameState, Player
+from game.roles import Role
+
+
+def _seat(role: Role, seat: int, name: str | None = None) -> Player:
+    return Player(
+        sid=f"s{seat}",
+        name=name or f"P{seat}",
+        seat=seat,
+        role=role,
+        alive=True,
+    )
+
+
+def test_same_guard_and_save_dies():
+    s = GameState(room_code="T", host_sid="s1")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.WEREWOLF, 2),
+        _seat(Role.WEREWOLF, 3),
+        _seat(Role.MECHANICAL_WOLF, 4),
+        _seat(Role.MEDIUM, 5),
+        _seat(Role.WITCH, 6),
+        _seat(Role.HUNTER, 7),
+        _seat(Role.GUARD, 8),
+        _seat(Role.VILLAGER, 9),
+        _seat(Role.VILLAGER, 10),
+        _seat(Role.VILLAGER, 11),
+        _seat(Role.VILLAGER, 12),
+    ]
+    s.day = 1
+    s.night_victim = 9
+    s.guard_protect = 9
+    s.witch_save = True
+    eng = GameEngine(s)
+    eng._resolve_night()
+    victim = s.player_by_seat(9)
+    assert victim is not None and not victim.alive
+    assert 9 in s.night_deaths
+
+
+def test_guard_only_lives():
+    s = GameState(room_code="T", host_sid="s1")
+    s.players = [_seat(Role.VILLAGER, 1), _seat(Role.WEREWOLF, 2), _seat(Role.GUARD, 3)]
+    s.day = 1
+    s.night_victim = 1
+    s.guard_protect = 1
+    s.witch_save = False
+    eng = GameEngine(s)
+    eng._resolve_night()
+    assert s.player_by_seat(1).alive
+
+
+def test_save_only_lives():
+    s = GameState(room_code="T", host_sid="s1")
+    s.players = [_seat(Role.VILLAGER, 1), _seat(Role.WEREWOLF, 2), _seat(Role.WITCH, 3)]
+    s.day = 2
+    s.night_victim = 1
+    s.witch_save = True
+    eng = GameEngine(s)
+    eng._resolve_night()
+    assert s.player_by_seat(1).alive
+
+
+def test_first_night_no_self_save():
+    s = GameState(room_code="T", host_sid="s6")
+    witch = _seat(Role.WITCH, 6)
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.VILLAGER, 2),
+        witch,
+    ]
+    s.phase = "night_witch"
+    s.day = 1
+    s.night_victim = 6
+    s.witch_has_save = True
+    eng = GameEngine(s)
+    err = eng.witch_act("s6", use_save=True)
+    assert err == "首夜不能自救"
+    assert s.witch_has_save is True
+
+
+def test_mech_must_learn_night_one():
+    s = GameState(room_code="T", host_sid="s4")
+    mech = _seat(Role.MECHANICAL_WOLF, 4)
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.VILLAGER, 2),
+        _seat(Role.VILLAGER, 3),
+        mech,
+    ]
+    s.phase = "night_mech_learn"
+    s.day = 1
+    eng = GameEngine(s)
+    err, info = eng.mech_learn("s4", None)
+    assert err == "第一夜必须学习技能，不能跳过"
+    assert info is None
+    assert s.mech_learned is False
+
+    err, info = eng.mech_learn("s4", 2)
+    assert err is None
+    assert info is not None and info.get("role_zh")
+    assert s.mech_learned is True
+    assert s.mech_learned_seat == 2
+
+
+def test_mech_can_skip_after_night_one():
+    s = GameState(room_code="T", host_sid="s4")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.VILLAGER, 2),
+        _seat(Role.MECHANICAL_WOLF, 4),
+    ]
+    s.phase = "night_mech_learn"
+    s.day = 2
+    eng = GameEngine(s)
+    err, info = eng.mech_learn("s4", None)
+    assert err is None
+    assert info == {"skipped": True}
+    assert s.mech_learned is False
+
+
+if __name__ == "__main__":
+    test_same_guard_and_save_dies()
+    test_guard_only_lives()
+    test_save_only_lives()
+    test_first_night_no_self_save()
+    test_mech_must_learn_night_one()
+    test_mech_can_skip_after_night_one()
+    print("all night rules ok")

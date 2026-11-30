@@ -17,7 +17,7 @@
     <header class="hero">
       <p class="eyebrow">课程演示 · 本地联机</p>
       <h1>月影狼人杀</h1>
-      <p class="sub">6~9 人标准局 · 狼人 / 预言家 / 女巫 / 猎人</p>
+      <p class="sub">12 人进阶板：通灵师 · 机械狼 · 守卫 · 警长 · 女巫 · 猎人</p>
     </header>
 
     <section id="gate" class="gate panel">
@@ -35,11 +35,16 @@
           </div>
         </div>
       </div>
-      <p class="hint">单人测试：多开浏览器标签，用不同昵称加入同一房间号。</p>
+      <p class="hint">一个人也能玩：创建房间后点「补机器人到 6 人」，再开始游戏。</p>
       <p id="gate-toast" class="toast"></p>
     </section>
 
     <section id="game" class="hidden">
+      <div class="toolbar">
+        <button id="btn-leave" type="button" class="ghost">退出房间</button>
+        <button id="btn-restart" type="button" class="ghost">重新开局</button>
+      </div>
+
       <div class="status-bar panel">
         <div class="status-item">
           <span class="label">房间</span>
@@ -98,6 +103,16 @@
   </div>
 
   <div id="banner" class="banner hidden" role="status"></div>
+
+  <div id="role-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <p class="modal-kicker">身份揭示</p>
+      <h2 id="role-modal-title">你的身份</h2>
+      <p id="role-modal-desc" class="modal-desc"></p>
+      <button id="role-modal-close" type="button">知道了，开始夜晚</button>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
 </body>
 </html>
