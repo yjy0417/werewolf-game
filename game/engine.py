@@ -1396,6 +1396,8 @@ class GameEngine:
             "sheriff_paused": self.s.sheriff_paused,
             "election_explode_count": self.s.election_explode_count,
             "board": "mech12" if len(self.s.players) == 12 else "standard",
+            "free_seats": self._free_seats() if self.s.phase == "lobby" else [],
+            "can_pick_seat": self.s.phase == "lobby",
         }
 
     def _annotate_explode(self, me: Player, acts: dict[str, Any]) -> dict[str, Any]:
@@ -1646,13 +1648,14 @@ class GameEngine:
         if len(self.s.players) >= target:
             return f"当前已有 {len(self.s.players)} 人，无需补位"
         used = {p.name for p in self.s.players}
+        free = self._free_seats()
         added = 0
         for name in BOT_NAMES:
-            if len(self.s.players) >= target:
+            if len(self.s.players) >= target or not free:
                 break
             if name in used:
                 continue
-            seat = len(self.s.players) + 1
+            seat = free.pop(0)
             self.s.players.append(
                 Player(sid=f"bot-{uuid4().hex[:8]}", name=name, seat=seat, is_bot=True)
             )
@@ -1660,7 +1663,30 @@ class GameEngine:
             added += 1
             self.s.add_log(f"机器人 {name} 加入（{seat} 号）。")
         if added == 0:
-            return "没有可用的机器人昵称"
+            return "没有可用的机器人昵称或空座位"
+        return None
+
+    def _free_seats(self) -> list[int]:
+        taken = {p.seat for p in self.s.players}
+        return [s for s in range(1, 13) if s not in taken]
+
+    def claim_seat(self, sid: str, seat: int) -> str | None:
+        """大厅内自选座位号。"""
+        if self.s.phase != "lobby":
+            return "只能在大厅换座位"
+        if seat < 1 or seat > 12:
+            return "座位号须在 1~12"
+        me = self.s.player_by_sid(sid)
+        if not me:
+            return "你不在房间中"
+        if me.seat == seat:
+            return None
+        occupied = self.s.player_by_seat(seat)
+        if occupied is not None:
+            return f"{seat} 号座位已被 {occupied.name} 占用"
+        old = me.seat
+        me.seat = seat
+        self.s.add_log(f"{me.name} 从 {old} 号换到 {seat} 号座位。")
         return None
 
     def run_bots(self, max_steps: int = 50) -> None:
@@ -1944,15 +1970,33 @@ class RoomManager:
             if code not in self.rooms:
                 return code
 
-    def create_room(self, host_sid: str, host_name: str) -> GameState:
+    def _pick_seat(self, state: GameState, preferred: int | None) -> int | None:
+        taken = {p.seat for p in state.players}
+        if preferred is not None and 1 <= preferred <= 12 and preferred not in taken:
+            return preferred
+        for s in range(1, 13):
+            if s not in taken:
+                return s
+        return None
+
+    def create_room(
+        self, host_sid: str, host_name: str, preferred_seat: int | None = None
+    ) -> GameState:
         code = self._code()
         state = GameState(room_code=code, host_sid=host_sid)
-        state.players.append(Player(sid=host_sid, name=host_name, seat=1))
-        state.add_log(f"{host_name} 创建了房间。")
+        seat = self._pick_seat(state, preferred_seat) or 1
+        state.players.append(Player(sid=host_sid, name=host_name, seat=seat))
+        state.add_log(f"{host_name} 创建了房间，坐在 {seat} 号。")
         self.rooms[code] = state
         return state
 
-    def join_room(self, code: str, sid: str, name: str) -> tuple[GameState | None, str | None]:
+    def join_room(
+        self,
+        code: str,
+        sid: str,
+        name: str,
+        preferred_seat: int | None = None,
+    ) -> tuple[GameState | None, str | None]:
         state = self.rooms.get(code.upper())
         if not state:
             return None, "房间不存在"
@@ -1962,7 +2006,11 @@ class RoomManager:
             return None, "房间已满（最多 12 人）"
         if any(p.name == name for p in state.players):
             return None, "昵称已被占用"
-        seat = len(state.players) + 1
+        seat = self._pick_seat(state, preferred_seat)
+        if seat is None:
+            return None, "没有空座位"
+        if preferred_seat is not None and preferred_seat != seat:
+            return None, f"{preferred_seat} 号座位已被占用，请换一个或留空自动分配"
         state.players.append(Player(sid=sid, name=name, seat=seat))
         state.add_log(f"{name} 加入了房间（{seat} 号）。")
         return state, None
@@ -1987,14 +2035,14 @@ class RoomManager:
             if state.phase == "lobby" or force:
                 if player.is_bot and not force:
                     return state
+                left_seat = player.seat
                 state.players = [p for p in state.players if p.sid != sid]
                 humans = [p for p in state.players if not p.is_bot]
                 if not humans:
                     del self.rooms[code]
                     return None
-                for i, p in enumerate(state.players, start=1):
-                    p.seat = i
-                state.add_log(f"{player.name} 离开了房间。")
+                # 固定座位号：离开后空出席位，不重排
+                state.add_log(f"{player.name} 离开了房间（原 {left_seat} 号空出）。")
                 if state.host_sid == sid:
                     state.host_sid = humans[0].sid
                     state.add_log(f"{humans[0].name} 成为新房主。")

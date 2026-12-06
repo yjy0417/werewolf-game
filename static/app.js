@@ -59,12 +59,19 @@
     { key: "ended", label: "结束" },
   ];
 
+  function preferredSeat() {
+    const el = document.getElementById("seat-pick");
+    const v = el ? el.value : "";
+    return v ? Number(v) : null;
+  }
+
   document.getElementById("btn-create").onclick = () => {
     const name = nameInput.value.trim();
     if (!name) return flash("请输入昵称", true);
     myName = name;
     localStorage.setItem("ww_name", name);
-    socket.emit("create_room", { name });
+    const seat = preferredSeat();
+    socket.emit("create_room", seat ? { name, seat } : { name });
   };
 
   document.getElementById("btn-join").onclick = () => {
@@ -73,7 +80,10 @@
     if (!name || !code) return flash("请填写昵称和房间号", true);
     myName = name;
     localStorage.setItem("ww_name", name);
-    socket.emit("join_room", { name, room_code: code });
+    const seat = preferredSeat();
+    const payload = { name, room_code: code };
+    if (seat) payload.seat = seat;
+    socket.emit("join_room", payload);
   };
 
   document.getElementById("btn-copy").onclick = async () => {
@@ -248,10 +258,37 @@
   function renderSeats(state) {
     seatsEl.innerHTML = "";
     const mySeat = state.you?.seat;
-    state.players.forEach((p, i) => {
+    const bySeat = {};
+    (state.players || []).forEach((p) => {
+      bySeat[p.seat] = p;
+    });
+    const lobbyPick = !!state.can_pick_seat;
+    const seatNums = lobbyPick
+      ? Array.from({ length: 12 }, (_, i) => i + 1)
+      : Object.keys(bySeat)
+          .map(Number)
+          .sort((a, b) => a - b);
+
+    seatNums.forEach((seat) => {
+      const p = bySeat[seat];
+
       const div = document.createElement("div");
       div.className = "seat";
-      div.style.animationDelay = `${i * 0.03}s`;
+      div.style.animationDelay = `${(seat - 1) * 0.02}s`;
+
+      if (!p) {
+        div.classList.add("empty");
+        div.innerHTML = `
+          <div class="num">${seat} 号座位</div>
+          <div class="name">空位</div>
+          <div class="tag">点击入座</div>
+        `;
+        div.title = `坐到 ${seat} 号`;
+        div.onclick = () => socket.emit("claim_seat", { seat });
+        seatsEl.appendChild(div);
+        return;
+      }
+
       if (!p.alive) div.classList.add("dead");
       if (p.role === "werewolf") div.classList.add("wolf");
       if (p.is_bot) div.classList.add("bot");
@@ -259,11 +296,13 @@
       if (p.is_candidate) div.classList.add("candidate");
       if (mySeat && p.seat === mySeat) div.classList.add("me");
 
-      const status = !p.alive
-        ? "已出局"
-        : p.role_zh
-          ? p.role_zh
-          : "存活";
+      const status = state.phase === "lobby"
+        ? (p.is_bot ? "机器人" : "已入座")
+        : !p.alive
+          ? "已出局"
+          : p.role_zh
+            ? p.role_zh
+            : "存活";
       const extra = [];
       if (p.is_sheriff) extra.push("警徽");
       if (p.is_candidate) extra.push("警上");

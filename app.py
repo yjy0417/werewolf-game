@@ -32,13 +32,24 @@ def _after_change(state) -> None:
     _broadcast(state)
 
 
+def _parse_seat(data) -> int | None:
+    raw = (data or {}).get("seat")
+    if raw in (None, "", "auto", 0, "0"):
+        return None
+    try:
+        seat = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return seat if 1 <= seat <= 12 else None
+
+
 @socketio.on("create_room")
 def on_create(data):
     name = (data or {}).get("name", "").strip()
     if not name:
         emit("error", {"message": "请输入昵称"})
         return
-    state = rooms.create_room(request.sid, name)
+    state = rooms.create_room(request.sid, name, preferred_seat=_parse_seat(data))
     join_room(state.room_code)
     emit("joined", {"room_code": state.room_code, "name": name})
     _broadcast(state)
@@ -52,12 +63,31 @@ def on_join(data):
     if not name or not code:
         emit("error", {"message": "请填写昵称和房间号"})
         return
-    state, err = rooms.join_room(code, request.sid, name)
+    state, err = rooms.join_room(
+        code, request.sid, name, preferred_seat=_parse_seat(data)
+    )
     if err:
         emit("error", {"message": err})
         return
     join_room(state.room_code)
     emit("joined", {"room_code": state.room_code, "name": name})
+    _broadcast(state)
+
+
+@socketio.on("claim_seat")
+def on_claim_seat(data):
+    state = _find_state(request.sid)
+    if not state:
+        emit("error", {"message": "你不在任何房间中"})
+        return
+    seat = _parse_seat(data)
+    if seat is None:
+        emit("error", {"message": "请选择 1~12 号座位"})
+        return
+    err = rooms.engine(state).claim_seat(request.sid, seat)
+    if err:
+        emit("error", {"message": err})
+        return
     _broadcast(state)
 
 

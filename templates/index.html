@@ -4,11 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>月影狼人杀</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@500;700&family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/style.css" />
-  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <script src="/static/socket.io.min.js"></script>
 </head>
 <body>
   <div class="atmosphere" aria-hidden="true"></div>
@@ -26,6 +23,24 @@
           <label for="name">你的昵称</label>
           <input id="name" maxlength="12" placeholder="例如：阿柚" autocomplete="nickname" />
         </div>
+        <div>
+          <label for="seat-pick">想坐几号（可选）</label>
+          <select id="seat-pick">
+            <option value="">自动分配空位</option>
+            <option value="1">1 号</option>
+            <option value="2">2 号</option>
+            <option value="3">3 号</option>
+            <option value="4">4 号</option>
+            <option value="5">5 号</option>
+            <option value="6">6 号</option>
+            <option value="7">7 号</option>
+            <option value="8">8 号</option>
+            <option value="9">9 号</option>
+            <option value="10">10 号</option>
+            <option value="11">11 号</option>
+            <option value="12">12 号</option>
+          </select>
+        </div>
         <div class="gate-actions">
           <button id="btn-create" type="button">创建房间</button>
           <div class="divider"><span>或加入已有房间</span></div>
@@ -35,7 +50,7 @@
           </div>
         </div>
       </div>
-      <p class="hint">一个人也能玩：创建房间后点「补机器人到 6 人」，再开始游戏。</p>
+      <p class="hint">可先选座位号；进房后也能点击空座位换座。一个人玩：补机器人后再开始。</p>
       <p id="gate-toast" class="toast"></p>
     </section>
 
