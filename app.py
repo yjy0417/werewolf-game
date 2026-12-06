@@ -203,6 +203,12 @@ def on_action(data):
         target = data.get("target")
         seat = int(target) if target not in (None, "", "tear", 0, "0", "skip") else None
         err = eng.sheriff_transfer(request.sid, seat)
+    elif kind == "wolf_explode":
+        err = eng.wolf_explode(request.sid)
+    elif kind == "explode_pass":
+        err = eng.explode_pass(request.sid)
+    elif kind == "explode_skip_window":
+        err = eng.explode_skip_window(request.sid)
     else:
         err = "未知操作"
 

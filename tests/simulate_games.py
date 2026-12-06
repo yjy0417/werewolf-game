@@ -41,12 +41,28 @@ def drive_until_need_host(eng: GameEngine, host_sid: str, max_steps: int = 200) 
             continue
 
         if s.phase == "day_talk":
+            if acts.get("can_explode") and random.random() < 0.05:
+                err = eng.wolf_explode(host_sid)
+                if err:
+                    raise SimError(f"自爆失败: {err}")
+                continue
             err = eng.advance_to_vote(host_sid)
             if err:
                 raise SimError(f"无法进入投票: {err}")
             continue
 
         # 房主仍存活且轮到他行动
+        if acts.get("can_explode") and t in (
+            "sheriff_run",
+            "sheriff_withdraw",
+            "sheriff_elect",
+            "vote",
+            "wait",
+        ) and random.random() < 0.06:
+            err = eng.wolf_explode(host_sid)
+            if err:
+                raise SimError(f"自爆失败: {err}")
+            continue
         if t == "guard":
             targets = acts.get("targets") or []
             if not targets:
@@ -140,12 +156,29 @@ def drive_until_need_host(eng: GameEngine, host_sid: str, max_steps: int = 200) 
             if err:
                 raise SimError(f"开枪失败: {err}")
             continue
+        if t == "day_double_explode":
+            if acts.get("can_explode") and random.random() < 0.2:
+                err = eng.wolf_explode(host_sid)
+            elif acts.get("can_pass"):
+                err = eng.explode_pass(host_sid)
+            elif acts.get("can_host_skip"):
+                err = eng.explode_skip_window(host_sid)
+            else:
+                err = None
+            if err:
+                raise SimError(f"双爆窗口失败: {err}")
+            continue
+        if acts.get("can_explode") and random.random() < 0.08:
+            err = eng.wolf_explode(host_sid)
+            if err:
+                raise SimError(f"自爆失败: {err}")
+            continue
 
         if t in ("wait", "spectate", "none", "lobby", "ended", "day_talk"):
             # 再跑一轮 bots；若阶段仍不变则可能卡死
             prev = s.phase
             eng.run_bots()
-            if s.phase == prev and s.phase not in ("day_talk", "day_announce", "ended"):
+            if s.phase == prev and s.phase not in ("day_talk", "day_announce", "ended", "day_double_explode"):
                 # 检查是否有任何人可行动
                 can = False
                 for p in s.alive_players():
@@ -271,7 +304,25 @@ def simulate_one(seed: int, players: int = 12) -> dict:
             if s.phase == "day_announce":
                 s.phase = "day_talk"
             elif s.phase == "day_talk":
-                eng.advance_to_vote("host")
+                if acts.get("can_explode") and random.random() < 0.05:
+                    eng.wolf_explode("host")
+                else:
+                    eng.advance_to_vote("host")
+            elif t == "day_double_explode":
+                if acts.get("can_explode") and random.random() < 0.25:
+                    eng.wolf_explode("host")
+                elif acts.get("can_pass"):
+                    eng.explode_pass("host")
+                elif acts.get("can_host_skip"):
+                    eng.explode_skip_window("host")
+            elif acts.get("can_explode") and t in (
+                "sheriff_run",
+                "sheriff_withdraw",
+                "sheriff_elect",
+                "vote",
+                "wait",
+            ) and random.random() < 0.06:
+                eng.wolf_explode("host")
             elif t == "guard":
                 targets = acts.get("targets") or []
                 (eng.guard_skip("host") if not targets else eng.guard_protect("host", random.choice(targets)))

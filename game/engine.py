@@ -32,9 +32,23 @@ PHASE_ZH = {
     "sheriff_transfer": "警徽移交",
     "day_talk": "白天 · 发言讨论",
     "day_vote": "白天 · 投票放逐",
+    "day_double_explode": "白天 · 双爆窗口",
     "hunter_shot": "猎人开枪",
     "ended": "游戏结束",
 }
+
+# 普通狼人可自爆的阶段（机械狼不能自爆）
+EXPLODE_PHASES = frozenset(
+    {
+        "sheriff_run",
+        "sheriff_withdraw",
+        "sheriff_elect",
+        "sheriff_transfer",
+        "day_talk",
+        "day_vote",
+        "day_double_explode",
+    }
+)
 
 BOT_NAMES = [
     "阿月", "阿影", "阿森", "阿夜", "阿川", "阿星", "阿岚", "阿泽",
@@ -124,6 +138,13 @@ class GameState:
     after_sheriff_next: str | None = None
     pending_hunter_after_sheriff: int | None = None
 
+    # 自爆 / 双爆吞警徽
+    explode_count: int = 0  # 同一次白天连锁（已选出警长后）的自爆次数
+    explode_passes: dict[str, bool] = field(default_factory=dict)
+    election_explode_count: int = 0  # 警长竞选跨天累计自爆次数（双爆吞徽）
+    sheriff_paused: bool = False  # 竞选因首爆暂停，次日续办
+    sheriff_resume_phase: str | None = None  # "sheriff_withdraw" | "sheriff_elect"
+
     def player_by_sid(self, sid: str) -> Player | None:
         for p in self.players:
             if p.sid == sid:
@@ -212,6 +233,11 @@ class GameEngine:
         self.s.sheriff_withdraw_choice.clear()
         self.s.after_sheriff_next = None
         self.s.pending_hunter_after_sheriff = None
+        self.s.explode_count = 0
+        self.s.explode_passes.clear()
+        self.s.election_explode_count = 0
+        self.s.sheriff_paused = False
+        self.s.sheriff_resume_phase = None
         self.s.mech_learned = False
         self.s.mech_learned_role = None
         self.s.mech_learned_seat = None
@@ -225,6 +251,8 @@ class GameEngine:
 
     def _begin_night(self) -> None:
         self.s.day += 1
+        self.s.explode_count = 0
+        self.s.explode_passes.clear()
         self.s.wolf_votes.clear()
         self.s.seer_check = None
         self.s.seer_result = None
@@ -700,12 +728,32 @@ class GameEngine:
         return p is not None and not p.alive
 
     def _enter_day_flow(self) -> None:
-        """天亮后：首日先上警竞选，否则进入讨论。"""
+        """天亮后：首日上警；若竞选被自爆暂停则次日续办；否则讨论。"""
         if not self.s.sheriff_elected:
+            if self.s.sheriff_paused and self.s.sheriff_resume_phase:
+                resume = self.s.sheriff_resume_phase
+                self.s.sheriff_paused = False
+                self.s.sheriff_votes.clear()
+                if resume == "sheriff_withdraw":
+                    self.s.sheriff_withdraw_choice.clear()
+                    self.s.phase = "sheriff_withdraw"
+                    self.s.add_log(
+                        "继续警长竞选 · 退水环节（再有狼人自爆将【双爆吞警徽】）。"
+                        f" 当前警上：{'、'.join(str(x) for x in self.s.sheriff_candidates) or '无'}。"
+                    )
+                else:
+                    self.s.phase = "sheriff_elect"
+                    self.s.add_log(
+                        "继续警长竞选 · 警下投票（再有狼人自爆将【双爆吞警徽】）。"
+                        f" 候选人：{'、'.join(str(x) for x in self.s.sheriff_candidates)}。"
+                    )
+                return
             self.s.sheriff_votes.clear()
             self.s.sheriff_run_choice.clear()
             self.s.sheriff_candidates = []
             self.s.sheriff_withdraw_choice.clear()
+            self.s.election_explode_count = 0
+            self.s.sheriff_resume_phase = None
             self.s.phase = "sheriff_run"
             self.s.add_log("进入警长环节：请选择【上警】或【不上警】。")
             return
@@ -917,6 +965,204 @@ class GameEngine:
         else:
             self._enter_day_flow()
         return None
+
+    def _can_wolf_explode(self, me: Player) -> bool:
+        return (
+            me.alive
+            and me.role == Role.WEREWOLF
+            and self.s.phase in EXPLODE_PHASES
+            and me.sid not in self.s.explode_passes
+        )
+
+    def _in_sheriff_election(self) -> bool:
+        return (not self.s.sheriff_elected) and self.s.phase in {
+            "sheriff_run",
+            "sheriff_withdraw",
+            "sheriff_elect",
+        }
+
+    def _day_kill(self, seat: int, reason: str) -> None:
+        p = self.s.player_by_seat(seat)
+        if not p or not p.alive:
+            return
+        p.alive = False
+        role_zh = ROLE_NAME_ZH.get(p.role, "?") if p.role else "?"
+        self.s.add_log(f"{seat} 号（{p.name}）因{reason}出局，身份是{role_zh}。")
+        if seat in self.s.sheriff_candidates:
+            self.s.sheriff_candidates = [
+                s for s in self.s.sheriff_candidates if s != seat
+            ]
+
+    def _swallow_badge(self, reason: str) -> None:
+        self.s.sheriff_seat = None
+        self.s.sheriff_elected = True
+        self.s.sheriff_candidates = []
+        self.s.sheriff_paused = False
+        self.s.sheriff_resume_phase = None
+        self.s.after_sheriff_next = None
+        self.s.pending_hunter_after_sheriff = None
+        self.s.add_log(reason or "警徽作废，本局不再有警长。")
+
+    def _pause_sheriff_election(self) -> None:
+        """竞选首爆：保存警上名单，次日续办；若候选归 0/1 则当场结算。"""
+        phase = self.s.phase
+        if phase == "sheriff_run":
+            for p in self.s.alive_players():
+                if p.sid not in self.s.sheriff_run_choice:
+                    self.s.sheriff_run_choice[p.sid] = False
+            self.s.sheriff_candidates = [
+                p.seat
+                for p in self.s.alive_players()
+                if self.s.sheriff_run_choice.get(p.sid) is True
+            ]
+            resume = "sheriff_withdraw"
+        elif phase == "sheriff_withdraw":
+            resume = "sheriff_withdraw"
+        else:
+            resume = "sheriff_elect"
+
+        cands = [s for s in self.s.sheriff_candidates]
+        if len(cands) == 0:
+            self.s.sheriff_elected = True
+            self.s.sheriff_seat = None
+            self.s.sheriff_paused = False
+            self.s.sheriff_resume_phase = None
+            self.s.add_log("自爆后无人留在警上，警徽流失。进入黑夜。")
+            self._after_explode_to_night()
+            return
+        if len(cands) == 1:
+            seat = cands[0]
+            self.s.sheriff_elected = True
+            self.s.sheriff_seat = seat
+            self.s.sheriff_paused = False
+            self.s.sheriff_resume_phase = None
+            self.s.sheriff_candidates = []
+            p = self.s.player_by_seat(seat)
+            name = p.name if p else "?"
+            self.s.add_log(f"自爆后仅剩 {seat} 号（{name}），直接当选警长。进入黑夜。")
+            self._after_explode_to_night()
+            return
+
+        self.s.sheriff_paused = True
+        self.s.sheriff_resume_phase = resume
+        self.s.sheriff_votes.clear()
+        if resume == "sheriff_withdraw":
+            self.s.sheriff_withdraw_choice.clear()
+        self.s.add_log(
+            f"警长竞选因自爆暂停（已保存警上：{'、'.join(str(x) for x in cands)}）。"
+            "公布后进入黑夜；次日继续竞选，若再自爆则【双爆吞警徽】。"
+        )
+        self._after_explode_to_night()
+
+    def _after_explode_to_night(self) -> None:
+        if self._check_win():
+            return
+        if self._sheriff_needs_transfer():
+            self.s.after_sheriff_next = "night"
+            self.s.pending_hunter_after_sheriff = None
+            self.s.phase = "sheriff_transfer"
+            self.s.add_log(
+                f"{self.s.sheriff_seat} 号警长已出局，请移交或撕毁警徽后进入黑夜。"
+            )
+            return
+        self._begin_night()
+
+    def wolf_explode(self, sid: str) -> str | None:
+        """普通狼人自爆。竞选中：首爆暂停次日续办，次爆吞徽；白天：可接双爆吞徽。"""
+        me = self.s.player_by_sid(sid)
+        if not me or not me.alive:
+            return "只有存活玩家可以自爆"
+        if me.role == Role.MECHANICAL_WOLF:
+            return "机械狼不能自爆"
+        if me.role != Role.WEREWOLF:
+            return "只有普通狼人可以自爆"
+        if self.s.phase not in EXPLODE_PHASES:
+            return "当前阶段不能自爆"
+        if sid in self.s.explode_passes:
+            return "你已选择不双爆"
+
+        self.s.day_votes.clear()
+        self.s.sheriff_votes.clear()
+        seat = me.seat
+        in_election = self._in_sheriff_election()
+        self._day_kill(seat, "自爆")
+
+        # —— 警长竞选中的双爆吞警徽（先结算徽再判胜负）——
+        if in_election:
+            self.s.election_explode_count += 1
+            self.s.explode_passes.clear()
+            if self.s.election_explode_count >= 2:
+                self._swallow_badge("双爆吞警徽！警长竞选作废，本局不再有警长。")
+                self.s.election_explode_count = 0
+                self.s.explode_count = 0
+                if self._check_win():
+                    return None
+                self._after_explode_to_night()
+                return None
+            if self._check_win():
+                return None
+            self._pause_sheriff_election()
+            return None
+
+        # —— 已选出警长后的白天自爆：给同日双爆窗口 ——
+        self.s.explode_count += 1
+        self.s.explode_passes.clear()
+
+        if self.s.explode_count >= 2:
+            if self.s.sheriff_seat is not None:
+                self.s.sheriff_seat = None
+                self.s.add_log("双爆吞警徽！警徽作废，本局不再有警长。")
+            else:
+                self.s.add_log("双爆成立（当前无警徽可吞），直接进入黑夜。")
+            self.s.explode_count = 0
+            self.s.explode_passes.clear()
+            if self._check_win():
+                return None
+            self._begin_night()
+            return None
+
+        if self._check_win():
+            return None
+
+        self.s.phase = "day_double_explode"
+        self.s.add_log(
+            f"{seat} 号狼人自爆！其余普通狼人可选择【双爆吞警徽】；"
+            "若无人双爆，则进入交徽（如有）或黑夜。"
+        )
+        if not self._alive_normal_wolves():
+            self._finish_explode_window()
+        return None
+
+    def explode_pass(self, sid: str) -> str | None:
+        """双爆窗口：普通狼选择不双爆。"""
+        if self.s.phase != "day_double_explode":
+            return "当前不是双爆窗口"
+        me = self.s.player_by_sid(sid)
+        if not me or not me.alive or me.role != Role.WEREWOLF:
+            return "只有存活的普通狼人可以表态"
+        if sid in self.s.explode_passes:
+            return "你已经表态过"
+        self.s.explode_passes[sid] = True
+        self.s.add_log(f"{me.seat} 号选择不双爆。")
+        wolves = self._alive_normal_wolves()
+        if wolves and all(w.sid in self.s.explode_passes for w in wolves):
+            self._finish_explode_window()
+        return None
+
+    def explode_skip_window(self, sid: str) -> str | None:
+        """房主跳过双爆窗口（无人再爆）。"""
+        if self.s.phase != "day_double_explode":
+            return "当前不是双爆窗口"
+        if sid != self.s.host_sid:
+            return "只有房主可以跳过双爆窗口"
+        self.s.add_log("房主确认：无人双爆，结束双爆窗口。")
+        self._finish_explode_window()
+        return None
+
+    def _finish_explode_window(self) -> None:
+        self.s.explode_count = 0
+        self.s.explode_passes.clear()
+        self._after_explode_to_night()
 
     def advance_to_vote(self, sid: str) -> str | None:
         if self.s.phase != "day_talk":
@@ -1131,17 +1377,31 @@ class GameEngine:
             "pending_hunter_seat": self.s.pending_hunter_seat,
             "sheriff_seat": self.s.sheriff_seat,
             "sheriff_candidates": list(self.s.sheriff_candidates),
+            "sheriff_paused": self.s.sheriff_paused,
+            "election_explode_count": self.s.election_explode_count,
             "board": "mech12" if len(self.s.players) == 12 else "standard",
         }
 
+    def _annotate_explode(self, me: Player, acts: dict[str, Any]) -> dict[str, Any]:
+        if self._can_wolf_explode(me):
+            acts = dict(acts)
+            acts["can_explode"] = True
+        return acts
+
     def _available_actions(self, me: Player | None) -> dict[str, Any]:
+        acts = self._available_actions_core(me)
+        if me and me.alive:
+            return self._annotate_explode(me, acts)
+        return acts
+
+    def _available_actions_core(self, me: Player | None) -> dict[str, Any]:
         if not me:
             return {"type": "none"}
         phase = self.s.phase
         if phase == "lobby":
             return {"type": "lobby", "can_start": me.sid == self.s.host_sid}
 
-        # 出局警长仍可移交警徽
+        # 出局警长仍可移交警徽（存活狼人仍可在交徽时自爆）
         if phase == "sheriff_transfer" and me.seat == self.s.sheriff_seat:
             return {
                 "type": "sheriff_transfer",
@@ -1156,6 +1416,29 @@ class GameEngine:
 
         if not me.alive:
             return {"type": "spectate"}
+
+        if phase == "day_double_explode":
+            if me.role == Role.WEREWOLF:
+                if me.sid in self.s.explode_passes:
+                    return {
+                        "type": "wait",
+                        "hint": "已选择不双爆，等待其他狼人 / 房主确认",
+                    }
+                return {
+                    "type": "day_double_explode",
+                    "can_explode": True,
+                    "can_pass": True,
+                    "can_host_skip": me.sid == self.s.host_sid,
+                }
+            if me.sid == self.s.host_sid:
+                return {
+                    "type": "day_double_explode",
+                    "can_host_skip": True,
+                }
+            return {
+                "type": "wait",
+                "hint": "狼人自爆后的双爆窗口：等待普通狼人决定是否双爆吞警徽",
+            }
 
         if phase == "sheriff_run" and me.alive:
             if me.sid in self.s.sheriff_run_choice:
@@ -1330,6 +1613,11 @@ class GameEngine:
         self.s.sheriff_withdraw_choice.clear()
         self.s.after_sheriff_next = None
         self.s.pending_hunter_after_sheriff = None
+        self.s.explode_count = 0
+        self.s.explode_passes.clear()
+        self.s.election_explode_count = 0
+        self.s.sheriff_paused = False
+        self.s.sheriff_resume_phase = None
         self.s.log = []
         self.s.add_log("对局已重置，回到大厅。")
 
@@ -1369,9 +1657,47 @@ class GameEngine:
                 return True
         return False
 
+    def _bot_maybe_explode(self) -> bool:
+        """白天阶段机器人小概率自爆，便于覆盖双爆路径。"""
+        if self.s.phase not in EXPLODE_PHASES:
+            return False
+        rate = 0.05 if self._in_sheriff_election() else 0.02
+        if self.s.phase == "day_double_explode":
+            rate = 0.1
+        for p in self._alive_normal_wolves():
+            if p.is_bot and random.random() < rate:
+                self.wolf_explode(p.sid)
+                return True
+        return False
+
     def _bot_step_once(self) -> bool:
         phase = self.s.phase
-        if phase in ("lobby", "ended", "day_talk", "day_announce"):
+        if phase in ("lobby", "ended", "day_announce"):
+            return False
+
+        if phase == "day_talk":
+            return self._bot_maybe_explode()
+
+        if phase == "day_double_explode":
+            if self._bot_maybe_explode():
+                return True
+            acted = False
+            for p in self._alive_normal_wolves():
+                if p.is_bot and p.sid not in self.s.explode_passes:
+                    self.explode_pass(p.sid)
+                    acted = True
+            if acted:
+                return True
+            # 无人可表态则结束窗口
+            wolves = self._alive_normal_wolves()
+            if not wolves or all(w.sid in self.s.explode_passes for w in wolves):
+                self._finish_explode_window()
+                return True
+            # 人类狼未表态：若房主是 bot 则跳过
+            host = self.s.player_by_sid(self.s.host_sid)
+            if host and host.is_bot:
+                self.explode_skip_window(self.s.host_sid)
+                return True
             return False
 
         # 防卡死：阶段里已无人可行动则自动推进
@@ -1422,6 +1748,10 @@ class GameEngine:
             else:
                 self._enter_day_flow()
             return True
+
+        if phase in ("sheriff_run", "sheriff_withdraw", "sheriff_elect", "day_vote", "sheriff_transfer"):
+            if self._bot_maybe_explode():
+                return True
 
         if phase == "sheriff_run":
             acted = False

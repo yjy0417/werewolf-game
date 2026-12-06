@@ -26,7 +26,7 @@
   let lastPhase = null;
 
   const ROLE_HELP = {
-    werewolf: "普通狼人：与狼同伴互认，夜晚共同出刀。不知道机械狼是谁。",
+    werewolf: "普通狼人：与狼同伴互认，夜晚共同出刀；白天可自爆。警长竞选首爆暂停次日续办，再爆则双爆吞警徽。不知道机械狼是谁。",
     mechanical_wolf: "与狼队不见面。第一夜必须学习一次他人身份并获得技能；普通狼全灭后才有狼刀；不能自爆。",
     villager: "平民：没有夜间技能，靠发言投票。",
     medium: "通灵师：每晚查验真实身份。未学习的机械狼显示为「狼人」，已学习则显示其学习后的身份。",
@@ -54,6 +54,7 @@
     { key: "sheriff_transfer", label: "交徽" },
     { key: "day_talk", label: "讨论" },
     { key: "day_vote", label: "投票" },
+    { key: "day_double_explode", label: "双爆" },
     { key: "hunter_shot", label: "开枪" },
     { key: "ended", label: "结束" },
   ];
@@ -286,6 +287,25 @@
     return p ? p.name : "";
   }
 
+  function appendExplodeButton(box, state, a) {
+    if (!a?.can_explode) return;
+    const electHint =
+      !state.sheriff_seat && (state.election_explode_count || 0) >= 1
+        ? "（再爆将双爆吞警徽）"
+        : state.phase?.startsWith("sheriff_")
+          ? "（竞选首爆会暂停，次日续办）"
+          : "（可接双爆吞警徽）";
+    const btn = document.createElement("button");
+    btn.className = "danger";
+    btn.textContent = `自爆亮身份 ${electHint}`;
+    btn.onclick = () => {
+      if (confirm("确认自爆？将立即亮出狼人身份并打断当前白天流程。")) {
+        socket.emit("action", { kind: "wolf_explode" });
+      }
+    };
+    box.appendChild(btn);
+  }
+
   function renderActions(state) {
     const a = state.actions || { type: "none" };
     const box = document.createElement("div");
@@ -446,7 +466,7 @@
     } else if (a.type === "sheriff_run") {
       setHint("上警报名");
       box.appendChild(title("是否上警？"));
-      box.appendChild(desc("上警＝成为候选人（之后可退水，但不能参与警下投票）。不上警＝警下，稍后给警上投票。"));
+      box.appendChild(desc("上警＝成为候选人（之后可退水，但不能参与警下投票）。不上警＝警下，稍后给警上投票。普通狼可自爆。"));
       const up = document.createElement("button");
       up.textContent = "上警（竞选）";
       up.onclick = () => socket.emit("action", { kind: "sheriff_run", run: true });
@@ -456,6 +476,7 @@
       down.textContent = "不上警（警下）";
       down.onclick = () => socket.emit("action", { kind: "sheriff_run", run: false });
       box.appendChild(down);
+      appendExplodeButton(box, state, a);
     } else if (a.type === "sheriff_withdraw") {
       setHint("警上决策");
       box.appendChild(title("继续竞选还是退水？"));
@@ -471,6 +492,7 @@
       wd.textContent = "退水（放弃竞选）";
       wd.onclick = () => socket.emit("action", { kind: "sheriff_withdraw", withdraw: true });
       box.appendChild(wd);
+      appendExplodeButton(box, state, a);
     } else if (a.type === "sheriff_elect") {
       setHint("警下投票");
       box.appendChild(title("警下投票选警长"));
@@ -485,6 +507,7 @@
       skip.textContent = "弃权";
       skip.onclick = () => socket.emit("action", { kind: "sheriff_elect", target: 0 });
       box.appendChild(skip);
+      appendExplodeButton(box, state, a);
     } else if (a.type === "sheriff_transfer") {
       setHint("移交警徽");
       box.appendChild(title("警徽移交"));
@@ -500,13 +523,14 @@
     } else if (a.type === "day_talk") {
       setHint(state.is_host ? "房主可推进" : "讨论中");
       box.appendChild(title("白天讨论"));
-      box.appendChild(desc("可当面讨论。房主确认后进入投票。"));
+      box.appendChild(desc("可当面讨论。房主确认后进入投票。普通狼可自爆打断白天。"));
       if (a.can_end_talk) {
         const btn = document.createElement("button");
         btn.textContent = "结束讨论，开始投票";
         btn.onclick = () => socket.emit("action", { kind: "end_talk" });
         box.appendChild(btn);
       }
+      appendExplodeButton(box, state, a);
     } else if (a.type === "vote") {
       setHint("轮到你了");
       box.appendChild(title("投票放逐"));
@@ -523,6 +547,38 @@
       skip.textContent = "弃权";
       skip.onclick = () => socket.emit("action", { kind: "vote", target: 0 });
       box.appendChild(skip);
+      appendExplodeButton(box, state, a);
+    } else if (a.type === "day_double_explode") {
+      setHint("双爆窗口");
+      box.appendChild(title("双爆吞警徽窗口"));
+      box.appendChild(desc(
+        "一名狼人已自爆。其余普通狼可再爆一次吞掉警徽；若全部选择不双爆，则交徽（如有）后进入黑夜。"
+      ));
+      if (a.can_explode) {
+        const boom = document.createElement("button");
+        boom.className = "danger";
+        boom.textContent = "双爆吞警徽";
+        boom.onclick = () => {
+          if (confirm("确认双爆？将吞掉警徽并进入黑夜。")) {
+            socket.emit("action", { kind: "wolf_explode" });
+          }
+        };
+        box.appendChild(boom);
+      }
+      if (a.can_pass) {
+        const pass = document.createElement("button");
+        pass.className = "ghost";
+        pass.textContent = "不双爆";
+        pass.onclick = () => socket.emit("action", { kind: "explode_pass" });
+        box.appendChild(pass);
+      }
+      if (a.can_host_skip) {
+        const skip = document.createElement("button");
+        skip.className = "ghost";
+        skip.textContent = "房主确认：无人双爆";
+        skip.onclick = () => socket.emit("action", { kind: "explode_skip_window" });
+        box.appendChild(skip);
+      }
     } else if (a.type === "hunter_shot") {
       setHint("轮到你了");
       box.appendChild(title("猎人开枪"));
@@ -556,10 +612,12 @@
       if (a.candidates && a.candidates.length) {
         box.appendChild(desc(`当前警上：${a.candidates.join("、")} 号`));
       }
+      appendExplodeButton(box, state, a);
     } else {
       setHint("等待中");
       box.appendChild(title("等待其他玩家 / 机器人"));
       box.appendChild(desc("当前阶段轮到其他角色行动，请稍候。"));
+      appendExplodeButton(box, state, a);
     }
 
     actionsEl.innerHTML = "";
