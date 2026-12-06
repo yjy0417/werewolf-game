@@ -98,9 +98,11 @@ class GameState:
     seer_result: str | None = None
     witch_save: bool | None = None
     witch_poison: int | None = None
+    witch_poison_source: int | None = None  # 下毒者座位（反弹用）
     witch_has_save: bool = True
     witch_has_poison: bool = True
     night_victim: int | None = None
+    knife_pierces_shield: bool = False  # 本夜狼刀是否破盾（机械双刀狼）
     night_deaths: list[int] = field(default_factory=list)
     day_votes: dict[str, int] = field(default_factory=dict)
     pending_hunter_seat: int | None = None
@@ -115,7 +117,7 @@ class GameState:
     mech_learned_role: Role | None = None
     mech_learned_seat: int | None = None
     mech_skill_from_day: int = 0  # >= 此天数技能生效（学习次夜）
-    mech_has_hunter: bool = False  # 学猎人当晚即可开枪
+    mech_has_hunter: bool = False  # 学猎人：死后可开枪（被毒除外；学到当晚死亡也可开枪）
     mech_poison_left: bool = False
     mech_guard_protect: int | None = None
     mech_last_guard_seat: int | None = None
@@ -184,11 +186,11 @@ class GameEngine:
         return self.s.alive_by_role(Role.MECHANICAL_WOLF)
 
     def _knife_actors(self) -> list[Player]:
-        """今晚谁持有狼刀。"""
+        """今晚谁持有狼刀。普通狼在则小狼出刀；全灭后机械狼持刀。"""
         normals = self._alive_normal_wolves()
         if normals:
             return normals
-        # 普通狼人全灭后，机械狼获得狼刀
+        # 普通狼人全灭后，机械狼获得狼刀（学狼则为破盾双刀）
         return self._alive_mech()
 
     def _mech_skills_ready(self) -> bool:
@@ -196,6 +198,24 @@ class GameEngine:
             self.s.mech_learned
             and self.s.mech_learned_role is not None
             and self.s.day >= self.s.mech_skill_from_day
+        )
+
+    def _mech_is_dual_wolf(self) -> bool:
+        """学到狼人：队友死后持破盾刀。"""
+        return (
+            self._mech_skills_ready()
+            and self.s.mech_learned_role == Role.WEREWOLF
+            and bool(self._alive_mech())
+            and not self._alive_normal_wolves()
+        )
+
+    def _mech_guard_covers(self, seat: int) -> bool:
+        return (
+            self._mech_skills_ready()
+            and self.s.mech_learned_role == Role.GUARD
+            and self.s.mech_guard_protect is not None
+            and self.s.mech_guard_protect > 0
+            and self.s.mech_guard_protect == seat
         )
 
     def _medium_check_result(self, target: Player) -> str:
@@ -210,6 +230,7 @@ class GameEngine:
     def _can_shoot_as_hunter(self, p: Player) -> bool:
         if p.role == Role.HUNTER:
             return True
+        # 机械猎人：学到后即可在死亡时开枪（含学习当晚），被毒除外
         if p.role == Role.MECHANICAL_WOLF and self.s.mech_has_hunter:
             return True
         return False
@@ -262,7 +283,9 @@ class GameEngine:
         self.s.seer_result = None
         self.s.witch_save = None
         self.s.witch_poison = None
+        self.s.witch_poison_source = None
         self.s.night_victim = None
+        self.s.knife_pierces_shield = False
         self.s.night_deaths = []
         self.s.day_votes.clear()
         self.s.guard_protect = None
@@ -385,6 +408,10 @@ class GameEngine:
         if me.role == Role.WEREWOLF and target.role == Role.WEREWOLF:
             return "不能刀狼人队友"
         self.s.wolf_votes[sid] = target_seat
+        if me.role == Role.MECHANICAL_WOLF and self._mech_is_dual_wolf():
+            self.s.add_log(f"{me.seat} 号（机械双刀）选择了袭击目标。")
+        else:
+            self.s.add_log(f"{me.seat} 号参与了袭击表决。")
 
         if all(w.sid in self.s.wolf_votes for w in actors):
             self._resolve_wolf_votes()
@@ -398,7 +425,11 @@ class GameEngine:
         max_v = max(counts.values())
         candidates = [s for s, c in counts.items() if c == max_v]
         self.s.night_victim = random.choice(candidates)
-        self.s.add_log("袭击目标已选定。")
+        self.s.knife_pierces_shield = self._mech_is_dual_wolf()
+        if self.s.knife_pierces_shield:
+            self.s.add_log("袭击目标已选定（机械双刀狼破盾刀，守卫挡不住）。")
+        else:
+            self.s.add_log("袭击目标已选定。")
 
     def _after_wolves(self) -> None:
         # 机械狼学习（未学习且存活）
@@ -437,19 +468,29 @@ class GameEngine:
         self.s.mech_skill_from_day = self.s.day + 1
         role_zh = ROLE_NAME_ZH[target.role]
         self.s.add_log("机械狼完成了一次学习。")
+        # 统一：学习当晚不算，从第二天晚上（次夜）起才可使用技能
         if target.role == Role.HUNTER:
             self.s.mech_has_hunter = True
-            self.s.mech_skill_from_day = self.s.day  # 当晚起可开枪
         elif target.role == Role.WITCH:
             self.s.mech_poison_left = True
-        skill_when = (
-            "当晚起生效"
-            if target.role == Role.HUNTER
-            else ("无技能" if target.role == Role.VILLAGER else "次夜起生效")
-        )
+        if target.role == Role.HUNTER:
+            skill_detail = "死亡可开枪（被毒除外）；学到当晚若非毒死亡也可开枪，其余夜间技能从第二天晚上起"
+        elif target.role == Role.WITCH:
+            skill_detail = "仅有一瓶毒药，无解药；从第二天晚上起才可使用"
+        elif target.role == Role.MEDIUM:
+            skill_detail = "每晚可查验一人真实身份；从第二天晚上起才可使用"
+        elif target.role == Role.GUARD:
+            skill_detail = "每晚守护一人；被守者吃毒则免疫并反弹；从第二天晚上起才可使用"
+        elif target.role == Role.WEREWOLF:
+            skill_detail = "机械双刀：队友全灭后开破盾刀；从第二天晚上起就绪"
+        elif target.role == Role.VILLAGER:
+            skill_detail = "平民无夜间技能"
+        else:
+            skill_detail = "从第二天晚上起才可使用"
+        skill_when = skill_detail
         note = (
             f"你学习了 {target_seat} 号（{target.name}），"
-            f"真实身份是【{role_zh}】，技能{skill_when}。"
+            f"真实身份是【{role_zh}】。{skill_detail}。"
         )
         me._mech_private_note = note  # type: ignore[attr-defined]
         info = {
@@ -562,6 +603,7 @@ class GameEngine:
                     return "毒杀目标无效"
                 if self.s.witch_poison is None:
                     self.s.witch_poison = poison_seat
+                    self.s.witch_poison_source = me.seat
                     self.s.mech_poison_left = False
                     self.s.add_log(f"有玩家对 {poison_seat} 号使用了毒药。")
             self.s.mech_witch_acted = True
@@ -593,6 +635,7 @@ class GameEngine:
                 return "毒杀目标无效"
             if self.s.witch_poison is None:
                 self.s.witch_poison = poison_seat
+                self.s.witch_poison_source = me.seat
                 self.s.witch_has_poison = False
                 self.s.add_log(f"女巫对 {poison_seat} 号使用了毒药。")
         if not use_save and poison_seat is None:
@@ -638,11 +681,16 @@ class GameEngine:
         self.s.add_log(f"{seat} 号（{p.name}）因{reason}出局，身份是{role_zh}。")
 
     def _resolve_night(self) -> None:
-        """夜间结算：狼刀 / 守卫 / 解药 / 同守同救 / 毒药。"""
+        """夜间结算：狼刀 / 守卫 / 解药 / 同守同救 / 毒药 / 机械守卫反弹。"""
         death_reason: dict[int, str] = {}
         victim = self.s.night_victim
         saved = bool(self.s.witch_save)
         guarded = victim is not None and self._is_protected(victim)
+        if guarded and self.s.knife_pierces_shield:
+            self.s.add_log(
+                f"{victim} 号虽有守护，但机械双刀狼破盾刀穿透，守护无效。"
+            )
+            guarded = False
 
         if victim is not None:
             if saved and guarded:
@@ -660,10 +708,22 @@ class GameEngine:
 
         poison = self.s.witch_poison
         if poison is not None:
-            # 毒药穿盾；若已因刀口死亡则保留原原因，否则记为毒药
-            if poison not in death_reason:
+            if self._mech_guard_covers(poison):
+                # 机械守卫：挡毒并反弹给下毒者
+                self.s.add_log(
+                    f"{poison} 号被机械守卫守护，免疫毒药；毒药反弹。"
+                )
+                src = self.s.witch_poison_source
+                if src is not None and src not in death_reason:
+                    src_p = self.s.player_by_seat(src)
+                    if src_p and src_p.alive:
+                        death_reason[src] = "毒药反弹"
+                        self.s.add_log(
+                            f"{src} 号被反弹毒药击杀。"
+                        )
+            elif poison not in death_reason:
+                # 普通守卫挡不住毒；若已因刀口死亡则保留原原因
                 death_reason[poison] = "毒药"
-                # 若刀口被单独救/守住，但仍被毒，补充说明
                 if poison == victim and (saved or guarded) and not (
                     saved and guarded
                 ):
@@ -675,7 +735,7 @@ class GameEngine:
             p = self.s.player_by_seat(seat)
             if not p or not p.alive:
                 continue
-            # 猎人：刀死或同守同救可开枪；毒杀不可开枪
+            # 猎人/机械猎人：刀死或同守同救可开枪；毒杀/反弹毒不可开枪
             if self._can_shoot_as_hunter(p) and reason in ("狼人袭击", "同守同救"):
                 hunter_trigger = seat
             self._kill(seat, reason)
@@ -1373,6 +1433,8 @@ class GameEngine:
                     and self.s.phase == "night_werewolf",
                     "has_hunter": self.s.mech_has_hunter,
                     "poison_left": self.s.mech_poison_left,
+                    "dual_wolf": self._mech_is_dual_wolf(),
+                    "pierce_knife": self._mech_is_dual_wolf(),
                     "note": getattr(me, "_mech_private_note", None),
                 }
             if me.role == Role.WEREWOLF and self.s.phase == "night_werewolf":
@@ -1603,9 +1665,11 @@ class GameEngine:
         self.s.seer_result = None
         self.s.witch_save = None
         self.s.witch_poison = None
+        self.s.witch_poison_source = None
         self.s.witch_has_save = True
         self.s.witch_has_poison = True
         self.s.night_victim = None
+        self.s.knife_pierces_shield = False
         self.s.night_deaths = []
         self.s.day_votes.clear()
         self.s.pending_hunter_seat = None

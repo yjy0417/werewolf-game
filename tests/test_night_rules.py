@@ -213,6 +213,132 @@ def test_day_double_explode_swallows_existing_badge():
     assert s.phase.startswith("night") or s.phase in ("night_guard", "ended")
 
 
+def test_mech_guard_blocks_poison_and_rebounds():
+    s = GameState(room_code="T", host_sid="s4")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.VILLAGER, 2),
+        _seat(Role.WITCH, 3),
+        _seat(Role.MECHANICAL_WOLF, 4),
+        _seat(Role.VILLAGER, 5),
+        _seat(Role.VILLAGER, 6),
+    ]
+    s.day = 2
+    s.mech_learned = True
+    s.mech_learned_role = Role.GUARD
+    s.mech_skill_from_day = 2
+    s.mech_guard_protect = 2
+    s.witch_poison = 2
+    s.witch_poison_source = 3
+    s.night_victim = None
+    eng = GameEngine(s)
+    eng._resolve_night()
+    assert s.player_by_seat(2).alive
+    assert not s.player_by_seat(3).alive
+    assert any("反弹" in line for line in s.log)
+
+
+def test_mech_dual_wolf_pierces_guard():
+    s = GameState(room_code="T", host_sid="s4")
+    s.players = [
+        _seat(Role.MECHANICAL_WOLF, 4),
+        _seat(Role.VILLAGER, 2),
+        _seat(Role.GUARD, 3),
+        _seat(Role.VILLAGER, 5),
+        _seat(Role.VILLAGER, 6),
+        _seat(Role.VILLAGER, 7),
+    ]
+    s.day = 3
+    s.mech_learned = True
+    s.mech_learned_role = Role.WEREWOLF
+    s.mech_skill_from_day = 2
+    s.night_victim = 2
+    s.guard_protect = 2
+    s.knife_pierces_shield = True
+    eng = GameEngine(s)
+    assert eng._mech_is_dual_wolf()
+    eng._resolve_night()
+    assert not s.player_by_seat(2).alive
+    assert any("破盾" in line for line in s.log)
+
+
+def test_mech_hunter_no_shot_when_poisoned():
+    s = GameState(room_code="T", host_sid="s4")
+    s.players = [
+        _seat(Role.MECHANICAL_WOLF, 4),
+        _seat(Role.WITCH, 3),
+        _seat(Role.VILLAGER, 2),
+        _seat(Role.VILLAGER, 5),
+        _seat(Role.VILLAGER, 6),
+        _seat(Role.VILLAGER, 7),
+    ]
+    s.day = 2
+    s.mech_learned = True
+    s.mech_learned_role = Role.HUNTER
+    s.mech_has_hunter = True
+    s.mech_skill_from_day = 2
+    s.witch_poison = 4
+    s.witch_poison_source = 3
+    s.night_victim = None
+    eng = GameEngine(s)
+    eng._resolve_night()
+    assert not s.player_by_seat(4).alive
+    pending = (s.pending_after_announce or {}).get("hunter_seat")
+    assert pending is None
+
+
+def test_mech_skills_only_from_second_night():
+    """首夜学习后，夜间行动技能当晚不可用；次夜起才可用。猎人枪例外。"""
+    s = GameState(room_code="T", host_sid="s4")
+    s.players = [
+        _seat(Role.MECHANICAL_WOLF, 4),
+        _seat(Role.GUARD, 8),
+        _seat(Role.VILLAGER, 2),
+        _seat(Role.VILLAGER, 3),
+        _seat(Role.WITCH, 6),
+        _seat(Role.MEDIUM, 5),
+    ]
+    s.phase = "night_mech_learn"
+    s.day = 1
+    eng = GameEngine(s)
+    err, _ = eng.mech_learn("s4", 8)
+    assert err is None
+    assert s.mech_learned_role == Role.GUARD
+    assert s.mech_skill_from_day == 2
+    assert not eng._mech_skills_ready()
+
+    s.day = 2
+    assert eng._mech_skills_ready()
+
+
+def test_mech_hunter_can_shoot_if_dies_night_one():
+    """首夜学猎人后，当晚被刀（非毒）死亡仍可开枪。"""
+    s = GameState(room_code="T", host_sid="s4")
+    s.players = [
+        _seat(Role.MECHANICAL_WOLF, 4),
+        _seat(Role.HUNTER, 7),
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.VILLAGER, 2),
+        _seat(Role.VILLAGER, 3),
+        _seat(Role.VILLAGER, 5),
+        _seat(Role.WITCH, 6),
+    ]
+    s.phase = "night_mech_learn"
+    s.day = 1
+    eng = GameEngine(s)
+    assert eng.mech_learn("s4", 7)[0] is None
+    assert s.mech_has_hunter
+    assert eng._can_shoot_as_hunter(s.player_by_sid("s4"))
+    assert not eng._mech_skills_ready()  # 夜间行动技能仍次夜
+
+    s.night_victim = 4
+    s.witch_poison = None
+    eng._resolve_night()
+    assert not s.player_by_seat(4).alive
+    pending = (s.pending_after_announce or {}).get("hunter_seat")
+    assert pending == 4
+
+
 if __name__ == "__main__":
     test_same_guard_and_save_dies()
     test_guard_only_lives()
@@ -224,4 +350,9 @@ if __name__ == "__main__":
     test_election_second_explode_swallows_badge()
     test_mech_cannot_explode()
     test_day_double_explode_swallows_existing_badge()
+    test_mech_guard_blocks_poison_and_rebounds()
+    test_mech_dual_wolf_pierces_guard()
+    test_mech_hunter_no_shot_when_poisoned()
+    test_mech_skills_only_from_second_night()
+    test_mech_hunter_can_shoot_if_dies_night_one()
     print("all night rules ok")

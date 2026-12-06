@@ -27,7 +27,7 @@
 
   const ROLE_HELP = {
     werewolf: "普通狼人：与狼同伴互认，夜晚共同出刀；白天可自爆。警长竞选首爆暂停次日续办，再爆则双爆吞警徽。不知道机械狼是谁。",
-    mechanical_wolf: "与狼队不见面。第一夜必须学习一次他人身份并获得技能；普通狼全灭后才有狼刀；不能自爆。",
+    mechanical_wolf: "与狼队不见面，不能自爆。第一夜必须学习。夜间技能一般从第二天晚上起才可用；例外：学猎人后，当晚若非毒死亡也可开枪。",
     villager: "平民：没有夜间技能，靠发言投票。",
     medium: "通灵师：每晚查验真实身份。未学习的机械狼显示为「狼人」，已学习则显示其学习后的身份。",
     seer: "预言家：每晚查验阵营（狼人/好人）。",
@@ -361,7 +361,7 @@
       ban.textContent =
         m.note ||
         `已学习 ${m.learned_seat} 号 → 【${m.learned_role_zh}】` +
-          (m.skills_ready ? "（技能已生效）" : "（技能次夜生效）");
+          (m.skills_ready ? "（技能已生效，可从今晚用）" : "（须等第二天晚上才能用）");
       box.appendChild(ban);
     } else if (state.you?.role === "mechanical_wolf" && state.you?.mech && !state.you.mech.learned) {
       const ban = document.createElement("div");
@@ -424,8 +424,8 @@
       box.appendChild(
         desc(
           must
-            ? "第一夜必须学习：点选一名玩家，立刻得知其真实身份并获得对应技能（猎人当晚可用，其余多在次夜生效）。"
-            : "点选一名玩家：立刻得知其真实身份，并获得对应技能（猎人当晚可用，其余多在次夜生效）。也可本夜不学。"
+            ? "第一夜必须学习。夜间技能一般次夜起可用；学猎人则当晚非毒死亡也可开枪。女巫毒/通灵/守卫/破盾刀仍次夜起。"
+            : "点选学习目标。夜间技能一般次夜起可用；猎人枪可在学到当晚非毒死亡时用。也可本夜不学。"
         )
       );
       box.appendChild(targetButtons(state, a.targets, (seat) => {
