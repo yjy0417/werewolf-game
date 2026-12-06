@@ -155,6 +155,13 @@ class GameState:
 
     # 天亮公布后待续：猎人 / 交徽 / 进入白天
     pending_after_announce: dict[str, Any] | None = None
+    # 首夜死讯延后：警徽落地或首日狼人自爆后再公开宣布
+    first_night_announce_pending: bool = False
+    deferred_night_logs: list[str] = field(default_factory=list)
+    # 首夜毒药暂缓生效：被毒者仍算存活，竞选中狼人可自爆「吞毒」
+    deferred_poison_deaths: dict[int, str] = field(default_factory=dict)
+    # 猎人开枪结束后的去向（day_flow / night），优先于 last_hunter_from
+    after_hunter_next: str | None = None
 
     def player_by_sid(self, sid: str) -> Player | None:
         for p in self.players:
@@ -269,6 +276,10 @@ class GameEngine:
         self.s.sheriff_paused = False
         self.s.sheriff_resume_phase = None
         self.s.pending_after_announce = None
+        self.s.first_night_announce_pending = False
+        self.s.deferred_night_logs.clear()
+        self.s.deferred_poison_deaths.clear()
+        self.s.after_hunter_next = None
         self.s.mech_learned = False
         self.s.mech_learned_role = None
         self.s.mech_learned_seat = None
@@ -679,14 +690,22 @@ class GameEngine:
                 return True
         return False
 
-    def _kill(self, seat: int, reason: str) -> None:
+    def _kill(self, seat: int, reason: str, *, public_log: bool = True) -> None:
         p = self.s.player_by_seat(seat)
         if not p or not p.alive:
             return
         p.alive = False
         self.s.night_deaths.append(seat)
-        role_zh = ROLE_NAME_ZH.get(p.role, "?") if p.role else "?"
-        self.s.add_log(f"{seat} 号（{p.name}）因{reason}出局，身份是{role_zh}。")
+        if public_log:
+            role_zh = ROLE_NAME_ZH.get(p.role, "?") if p.role else "?"
+            self.s.add_log(f"{seat} 号（{p.name}）因{reason}出局，身份是{role_zh}。")
+
+    def _night_public_log(self, msg: str) -> None:
+        """首夜结算细节延后到正式公布；次夜起直接写公开日志。"""
+        if self.s.day == 1:
+            self.s.deferred_night_logs.append(msg)
+        else:
+            self.s.add_log(msg)
 
     def _resolve_night(self) -> None:
         """夜间结算：狼刀 / 守卫 / 解药 / 同守同救 / 毒药 / 机械守卫反弹。"""
@@ -694,8 +713,10 @@ class GameEngine:
         victim = self.s.night_victim
         saved = bool(self.s.witch_save)
         guarded = victim is not None and self._is_protected(victim)
+        if self.s.day == 1:
+            self.s.deferred_night_logs.clear()
         if guarded and self.s.knife_pierces_shield:
-            self.s.add_log(
+            self._night_public_log(
                 f"{victim} 号虽有守护，但机械双刀狼破盾刀穿透，守护无效。"
             )
             guarded = False
@@ -704,13 +725,13 @@ class GameEngine:
             if saved and guarded:
                 # 同守同救：盾与解药落在同一刀口上 → 死亡
                 death_reason[victim] = "同守同救"
-                self.s.add_log(
+                self._night_public_log(
                     f"{victim} 号同时被守护与解救（同守同救），死亡。"
                 )
             elif saved:
-                self.s.add_log(f"{victim} 号被解药救下。")
+                self._night_public_log(f"{victim} 号被解药救下。")
             elif guarded:
-                self.s.add_log(f"{victim} 号被守护，抵御了袭击。")
+                self._night_public_log(f"{victim} 号被守护，抵御了袭击。")
             else:
                 death_reason[victim] = "狼人袭击"
 
@@ -718,7 +739,7 @@ class GameEngine:
         if poison is not None:
             if self._mech_guard_covers(poison):
                 # 机械守卫：挡毒并反弹给下毒者
-                self.s.add_log(
+                self._night_public_log(
                     f"{poison} 号被机械守卫守护，免疫毒药；毒药反弹。"
                 )
                 src = self.s.witch_poison_source
@@ -726,7 +747,7 @@ class GameEngine:
                     src_p = self.s.player_by_seat(src)
                     if src_p and src_p.alive:
                         death_reason[src] = "毒药反弹"
-                        self.s.add_log(
+                        self._night_public_log(
                             f"{src} 号被反弹毒药击杀。"
                         )
             elif poison not in death_reason:
@@ -735,11 +756,17 @@ class GameEngine:
                 if poison == victim and (saved or guarded) and not (
                     saved and guarded
                 ):
-                    self.s.add_log(f"{poison} 号虽躲过刀口，仍死于毒药。")
+                    self._night_public_log(
+                        f"{poison} 号虽躲过刀口，仍死于毒药。"
+                    )
 
         self.s.night_deaths = []
+        if self.s.day == 1:
+            self.s.deferred_poison_deaths.clear()
         hunter_trigger: int | None = None
         death_reasons_for_hunter: dict[int, str] = {}
+        # 首夜死讯延后公开：结算时不写公开身份日志
+        silent_public = self.s.day == 1
         for seat, reason in death_reason.items():
             p = self.s.player_by_seat(seat)
             if not p or not p.alive:
@@ -748,20 +775,37 @@ class GameEngine:
             # 猎人/机械猎人：刀死或同守同救可开枪；毒杀/反弹毒不可开枪
             if self._can_shoot_as_hunter(p) and reason in ("狼人袭击", "同守同救"):
                 hunter_trigger = seat
-            self._kill(seat, reason)
+            # 双爆板「吞毒」：首夜毒药暂不杀掉，竞选中被毒狼人仍可自爆吞掉该毒
+            if silent_public and reason in ("毒药", "毒药反弹"):
+                self.s.night_deaths.append(seat)
+                self.s.deferred_poison_deaths[seat] = reason
+                self.s.deferred_night_logs.append(
+                    f"{seat} 号（{p.name}）因{reason}出局，身份是"
+                    f"{ROLE_NAME_ZH.get(p.role, '?') if p.role else '?'}。"
+                )
+                continue
+            self._kill(seat, reason, public_log=not silent_public)
+            if silent_public:
+                self.s.deferred_night_logs.append(
+                    f"{seat} 号（{p.name}）因{reason}出局，身份是"
+                    f"{ROLE_NAME_ZH.get(p.role, '?') if p.role else '?'}。"
+                )
 
         # 若有可开枪猎人，必须先走知情/开枪，不能提前判胜（否则枪被吞）
         if hunter_trigger is None and self._check_win():
             self.s.pending_after_announce = None
+            self.s.first_night_announce_pending = False
             self.s.phase = "ended"
             return
 
-        # 猎人夜间知情：每人得知今晚自己的开枪情况，再进入天亮公布
+        # 猎人夜间知情后：次夜起直接公布；首日先上警，警徽落地/自爆后再公布
         self.s.pending_after_announce = {
             "hunter_seat": hunter_trigger,
             "hunter_from": "night",
             "default_next": "day_flow",
         }
+        if self.s.day == 1:
+            self.s.first_night_announce_pending = True
         self._start_hunter_night_phase(death_reasons_for_hunter, hunter_trigger)
 
     def _is_hunter_role_player(self, p: Player) -> bool:
@@ -834,16 +878,76 @@ class GameEngine:
     def _enter_day_announce_after_hunter_night(self) -> None:
         self.s.hunter_night_info.clear()
         self.s.hunter_night_ack.clear()
+        # 首日：先上警，警徽落地或狼人自爆后再公布昨夜
+        if self.s.day == 1 and self.s.first_night_announce_pending:
+            self.s.add_log(
+                "天亮了。首日先进行警长竞选；警徽落地或狼人自爆后再公布昨夜情况。"
+            )
+            self._enter_day_flow()
+            return
+        self._start_day_announce()
+
+    def _apply_deferred_poison_deaths(self) -> None:
+        """正式公布前：兑现尚未被自爆吞掉的首夜毒药。"""
+        for seat, reason in list(self.s.deferred_poison_deaths.items()):
+            p = self.s.player_by_seat(seat)
+            if p and p.alive:
+                # 日志已在 deferred_night_logs 中，此处只改存活
+                p.alive = False
+                if seat not in self.s.night_deaths:
+                    self.s.night_deaths.append(seat)
+            self.s.deferred_poison_deaths.pop(seat, None)
+
+    def _swallow_poison_if_any(self, seat: int) -> bool:
+        """竞选自爆吞毒：撤销该座位的首夜毒药死亡。毒药仍算已使用。"""
+        if seat not in self.s.deferred_poison_deaths:
+            return False
+        reason = self.s.deferred_poison_deaths.pop(seat)
+        self.s.night_deaths = [x for x in self.s.night_deaths if x != seat]
+        # 去掉延后日志里对应毒杀行，避免公布时仍出现
+        needle = f"{seat} 号"
+        self.s.deferred_night_logs = [
+            line
+            for line in self.s.deferred_night_logs
+            if not (needle in line and reason in line)
+        ]
+        self.s.add_log(
+            f"{seat} 号自爆吞毒：昨夜【{reason}】被吞掉，不再生效（女巫药已消耗）。"
+        )
+        return True
+
+    def _start_day_announce(self) -> None:
+        """正式公布昨夜死亡（含首日延后宣布）。"""
+        self.s.first_night_announce_pending = False
+        self._apply_deferred_poison_deaths()
+        if self.s.deferred_night_logs:
+            for line in self.s.deferred_night_logs:
+                self.s.add_log(line)
+            self.s.deferred_night_logs.clear()
         self.s.phase = "day_announce"
         if not self.s.night_deaths:
             self.s.add_log("昨夜是平安夜，无人死亡。")
         else:
             seats = "、".join(str(x) for x in self.s.night_deaths)
-            self.s.add_log(f"天亮了，昨夜死亡：{seats} 号。")
-        # 若 pending 含可开枪猎人，不在此处判胜，留给开枪后再判定
+            self.s.add_log(f"公布昨夜情况：死亡 {seats} 号。")
         pending = self.s.pending_after_announce or {}
         if pending.get("hunter_seat") is None and self._check_win():
             self.s.pending_after_announce = None
+
+    def _after_sheriff_badge_settled(self) -> None:
+        """警徽落地（当选/流失/无人上警）后：若有首夜待公布则先宣布。"""
+        if self.s.first_night_announce_pending:
+            pending = self.s.pending_after_announce or {
+                "hunter_seat": None,
+                "hunter_from": "night",
+                "default_next": "day_flow",
+            }
+            pending["default_next"] = "day_flow"
+            self.s.pending_after_announce = pending
+            self._start_day_announce()
+            return
+        self.s.phase = "day_talk"
+        self.s.add_log("进入白天讨论。")
 
     def _continue_after_deaths(
         self,
@@ -859,6 +963,7 @@ class GameEngine:
             )
             self.s.pending_hunter_after_sheriff = hunter_seat
             self.s.last_hunter_from = hunter_from
+            self.s.after_hunter_next = default_next
             self.s.phase = "sheriff_transfer"
             self.s.add_log(
                 f"{self.s.sheriff_seat} 号警长出局，请移交或撕毁警徽。"
@@ -867,6 +972,7 @@ class GameEngine:
         if hunter_seat is not None:
             self.s.pending_hunter_seat = hunter_seat
             self.s.last_hunter_from = hunter_from
+            self.s.after_hunter_next = default_next
             self.s.phase = "hunter_shot"
             self.s.add_log(f"{hunter_seat} 号可以开枪。")
             return
@@ -967,8 +1073,7 @@ class GameEngine:
             self.s.sheriff_elected = True
             self.s.sheriff_seat = None
             self.s.add_log("无人上警，本局无警长。")
-            self.s.phase = "day_talk"
-            self.s.add_log("进入白天讨论。")
+            self._after_sheriff_badge_settled()
             return
         self.s.sheriff_withdraw_choice.clear()
         self.s.phase = "sheriff_withdraw"
@@ -1013,8 +1118,7 @@ class GameEngine:
             self.s.sheriff_elected = True
             self.s.sheriff_seat = None
             self.s.add_log("全部退水，本局无警长。")
-            self.s.phase = "day_talk"
-            self.s.add_log("进入白天讨论。")
+            self._after_sheriff_badge_settled()
             return
         if len(cands) == 1:
             seat = cands[0]
@@ -1024,8 +1128,7 @@ class GameEngine:
             self.s.add_log(
                 f"仅剩 {seat} 号（{p.name if p else '?'}）在警上，直接当选警长（1.5票权）。"
             )
-            self.s.phase = "day_talk"
-            self.s.add_log("进入白天讨论。")
+            self._after_sheriff_badge_settled()
             return
         self.s.sheriff_votes.clear()
         self.s.phase = "sheriff_elect"
@@ -1092,8 +1195,7 @@ class GameEngine:
                     f"{top[0]} 号（{name}）当选警长（投票权 1.5票）。"
                 )
         self.s.sheriff_candidates = []
-        self.s.phase = "day_talk"
-        self.s.add_log("进入白天讨论。")
+        self._after_sheriff_badge_settled()
 
     def sheriff_transfer(self, sid: str, target_seat: int | None) -> str | None:
         if self.s.phase != "sheriff_transfer":
@@ -1131,8 +1233,12 @@ class GameEngine:
         return None
 
     def _can_wolf_explode(self, me: Player) -> bool:
+        pending_poison = (
+            self.s.first_night_announce_pending
+            and me.seat in self.s.deferred_poison_deaths
+        )
         return (
-            me.alive
+            (me.alive or pending_poison)
             and me.role == Role.WEREWOLF
             and self.s.phase in EXPLODE_PHASES
             and me.sid not in self.s.explode_passes
@@ -1221,6 +1327,18 @@ class GameEngine:
     def _after_explode_to_night(self) -> None:
         if self._check_win():
             return
+        # 首日自爆：先公布昨夜，再（猎人开枪后）入夜
+        if self.s.first_night_announce_pending:
+            pending = self.s.pending_after_announce or {
+                "hunter_seat": None,
+                "hunter_from": "night",
+                "default_next": "night",
+            }
+            pending["default_next"] = "night"
+            self.s.pending_after_announce = pending
+            self.s.add_log("狼人自爆，现公布首夜情况，随后进入黑夜。")
+            self._start_day_announce()
+            return
         if self._sheriff_needs_transfer():
             self.s.after_sheriff_next = "night"
             self.s.pending_hunter_after_sheriff = None
@@ -1232,9 +1350,16 @@ class GameEngine:
         self._begin_night()
 
     def wolf_explode(self, sid: str) -> str | None:
-        """普通狼人自爆。竞选中：首爆暂停次日续办，次爆吞徽；白天：可接双爆吞徽。"""
+        """普通狼人自爆。竞选中：首爆暂停次日续办，次爆吞徽；白天：可接双爆吞徽。
+        双爆板支持首夜「吞毒」：被毒狼人在竞选中仍可自爆并撤销该毒杀。"""
         me = self.s.player_by_sid(sid)
-        if not me or not me.alive:
+        if not me:
+            return "只有存活玩家可以自爆"
+        # 首夜暂缓毒杀的狼人仍视为可自爆（吞毒）
+        pending_poison = me.seat in self.s.deferred_poison_deaths
+        if not me.alive and not (
+            pending_poison and self.s.first_night_announce_pending
+        ):
             return "只有存活玩家可以自爆"
         if me.role == Role.MECHANICAL_WOLF:
             return "机械狼不能自爆"
@@ -1249,7 +1374,14 @@ class GameEngine:
         self.s.sheriff_votes.clear()
         seat = me.seat
         in_election = self._in_sheriff_election()
-        self._day_kill(seat, "自爆")
+        # 竞选中自爆可吞掉作用在自己身上的首夜毒药
+        if in_election and self.s.first_night_announce_pending:
+            self._swallow_poison_if_any(seat)
+        # 若此前因毒暂缓未死，这里按自爆出局
+        if me.alive:
+            self._day_kill(seat, "自爆")
+        else:
+            self.s.add_log(f"{seat} 号（{me.name}）因自爆出局，身份是狼人。")
 
         # —— 警长竞选中的双爆吞警徽（先结算徽再判胜负）——
         if in_election:
@@ -1282,7 +1414,7 @@ class GameEngine:
             self.s.explode_passes.clear()
             if self._check_win():
                 return None
-            self._begin_night()
+            self._after_explode_to_night()
             return None
 
         if self._check_win():
@@ -1434,10 +1566,14 @@ class GameEngine:
         return None
 
     def _after_hunter(self) -> None:
-        if self.s.last_hunter_from == "night":
-            self._enter_day_flow()
-        else:
+        nxt = self.s.after_hunter_next
+        self.s.after_hunter_next = None
+        if nxt is None:
+            nxt = "day_flow" if self.s.last_hunter_from == "night" else "night"
+        if nxt == "night":
             self._begin_night()
+        else:
+            self._enter_day_flow()
 
     def _check_win(self) -> bool:
         """胜负：好人屠狼；狼人屠边（屠光神牌或屠光平民）。"""
@@ -1550,7 +1686,14 @@ class GameEngine:
             "you": private,
             "actions": self._available_actions(me),
             "is_host": sid == self.s.host_sid,
-            "night_deaths": list(self.s.night_deaths),
+            # 首日上警期间隐藏死讯列表，正式公布阶段再展示
+            "night_deaths": (
+                []
+                if self.s.first_night_announce_pending
+                and self.s.phase != "day_announce"
+                else list(self.s.night_deaths)
+            ),
+            "first_night_announce_pending": self.s.first_night_announce_pending,
             "pending_hunter_seat": self.s.pending_hunter_seat,
             "sheriff_seat": self.s.sheriff_seat,
             "sheriff_candidates": list(self.s.sheriff_candidates),
@@ -1819,6 +1962,10 @@ class GameEngine:
         self.s.sheriff_paused = False
         self.s.sheriff_resume_phase = None
         self.s.pending_after_announce = None
+        self.s.first_night_announce_pending = False
+        self.s.deferred_night_logs.clear()
+        self.s.deferred_poison_deaths.clear()
+        self.s.after_hunter_next = None
         self.s.log = []
         self.s.add_log("对局已重置，回到大厅。")
 

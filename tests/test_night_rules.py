@@ -138,6 +138,8 @@ def test_election_first_explode_pauses():
     s.sheriff_candidates = [1, 3, 4]
     s.sheriff_run_choice = {"s1": True, "s2": False, "s3": True, "s4": True, "s5": False, "s6": False}
     eng = GameEngine(s)
+    # 该用例模拟「非首夜待公布」时的竞选首爆：直接入夜
+    s.first_night_announce_pending = False
     err = eng.wolf_explode("s1")
     assert err is None
     assert not s.player_by_seat(1).alive
@@ -350,6 +352,7 @@ def test_hunter_night_status_alive():
         _seat(Role.WEREWOLF, 1),
         _seat(Role.VILLAGER, 2),
         _seat(Role.VILLAGER, 3),
+        _seat(Role.WITCH, 4),
     ]
     s.day = 1
     s.night_victim = 2
@@ -359,7 +362,110 @@ def test_hunter_night_status_alive():
     assert "s7" in s.hunter_night_info
     assert s.hunter_night_info["s7"]["died"] is False
     assert eng.hunter_status_ack("s7") is None
+    # 首日：猎人知情后先上警，不立刻公布夜死
+    assert s.phase == "sheriff_run"
+    assert s.first_night_announce_pending is True
+
+
+def test_day1_sheriff_before_night_announce():
+    """首日天亮先上警；警徽落地后再公布昨夜。"""
+    s = GameState(room_code="T", host_sid="s1")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.WEREWOLF, 2),
+        _seat(Role.VILLAGER, 3),
+        _seat(Role.VILLAGER, 4),
+        _seat(Role.WITCH, 5),
+        _seat(Role.HUNTER, 6),
+        _seat(Role.GUARD, 7),
+    ]
+    s.day = 1
+    s.night_victim = 3
+    eng = GameEngine(s)
+    eng._resolve_night()
+    # 无猎人夜间 ack 需求时可能直接进上警；有猎人则 ack 后进上警
+    if s.phase == "night_hunter":
+        for sid in list(s.hunter_night_info):
+            eng.hunter_status_ack(sid)
+    assert s.phase == "sheriff_run"
+    assert s.first_night_announce_pending
+    assert not any(x.startswith("公布昨夜情况") for x in s.log)
+    # 全员不上警 → 警徽落地 → 公布
+    for p in s.alive_players():
+        eng.sheriff_run(p.sid, False)
+    assert s.sheriff_elected
     assert s.phase == "day_announce"
+    assert not s.first_night_announce_pending
+    assert any(x.startswith("公布昨夜情况") or "平安夜" in x for x in s.log)
+    assert eng.ack_announce("s1") is None
+    assert s.phase == "day_talk"
+
+
+def test_day1_explode_triggers_night_announce():
+    """首日竞选中狼人自爆 → 先公布昨夜再入夜。"""
+    s = GameState(room_code="T", host_sid="s1")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.WEREWOLF, 2),
+        _seat(Role.VILLAGER, 3),
+        _seat(Role.VILLAGER, 4),
+        _seat(Role.WITCH, 5),
+        _seat(Role.GUARD, 6),
+    ]
+    s.day = 1
+    s.night_victim = 3
+    eng = GameEngine(s)
+    eng._resolve_night()
+    if s.phase == "night_hunter":
+        for sid in list(s.hunter_night_info):
+            eng.hunter_status_ack(sid)
+    assert s.phase == "sheriff_run"
+    assert eng.wolf_explode("s1") is None
+    assert s.phase == "day_announce"
+    assert not s.first_night_announce_pending
+    assert (s.pending_after_announce or {}).get("default_next") == "night"
+    assert eng.ack_announce("s1") is None
+    assert s.phase.startswith("night")
+
+
+def test_day1_explode_swallows_own_poison():
+    """双爆板吞毒：首夜毒中狼人，竞选中自爆可吞掉该毒杀。"""
+    s = GameState(room_code="T", host_sid="s5")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.WEREWOLF, 2),
+        _seat(Role.VILLAGER, 3),
+        _seat(Role.VILLAGER, 4),
+        _seat(Role.WITCH, 5),
+        _seat(Role.GUARD, 6),
+        _seat(Role.HUNTER, 7),
+    ]
+    s.day = 1
+    s.night_victim = 3
+    s.witch_poison = 1
+    s.witch_poison_source = 5
+    s.witch_has_poison = False
+    eng = GameEngine(s)
+    eng._resolve_night()
+    if s.phase == "night_hunter":
+        for sid in list(s.hunter_night_info):
+            eng.hunter_status_ack(sid)
+    assert s.phase == "sheriff_run"
+    # 刀死 3 号已死；1 号被毒但暂缓，仍存活可自爆
+    assert not s.player_by_seat(3).alive
+    assert s.player_by_seat(1).alive
+    assert 1 in s.deferred_poison_deaths
+    assert eng.wolf_explode("s1") is None
+    assert 1 not in s.deferred_poison_deaths
+    assert 1 not in s.night_deaths
+    assert any("吞毒" in x for x in s.log)
+    assert not s.player_by_seat(1).alive
+    assert s.phase == "day_announce"
+    # 公布应有刀口 3 号，不应再把 1 号算作毒死
+    assert 3 in s.night_deaths
+    assert 1 not in s.night_deaths
+    assert eng.ack_announce("s5") is None
+    assert s.phase.startswith("night")
 
 
 def test_hunter_shot_not_swallowed_when_night_kill_would_end():
@@ -487,6 +593,9 @@ if __name__ == "__main__":
     test_mech_skills_only_from_second_night()
     test_mech_hunter_can_shoot_if_dies_night_one()
     test_hunter_night_status_alive()
+    test_day1_sheriff_before_night_announce()
+    test_day1_explode_triggers_night_announce()
+    test_day1_explode_swallows_own_poison()
     test_hunter_shot_not_swallowed_when_night_kill_would_end()
     test_hunter_shot_after_vote_not_swallowed()
     test_wolf_wins_by_killing_all_gods()

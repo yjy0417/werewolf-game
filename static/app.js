@@ -494,7 +494,7 @@
       }
     } else if (state.phase === "day_announce" && state.is_host) {
       setHint("房主操作");
-      box.appendChild(title("昨夜已结算"));
+      box.appendChild(title("公布昨夜情况"));
       const deaths = (state.night_deaths || []).length
         ? `死亡：${state.night_deaths.join("、")} 号`
         : "昨夜平安夜";
@@ -506,7 +506,12 @@
     } else if (a.type === "sheriff_run") {
       setHint("上警报名");
       box.appendChild(title("是否上警？"));
-      box.appendChild(desc("上警＝成为候选人（之后可退水，但不能参与警下投票）。不上警＝警下，稍后给警上投票。普通狼可自爆。"));
+      box.appendChild(desc(
+        (state.first_night_announce_pending
+          ? "首日先竞选警长；警徽落地或狼人自爆后再公布昨夜。双爆板下，昨夜被毒的狼人仍可自爆「吞毒」。"
+          : "") +
+        "上警＝成为候选人（之后可退水，但不能参与警下投票）。不上警＝警下，稍后给警上投票。普通狼可自爆。"
+      ));
       const up = document.createElement("button");
       up.textContent = "上警（竞选）";
       up.onclick = () => socket.emit("action", { kind: "sheriff_run", run: true });
