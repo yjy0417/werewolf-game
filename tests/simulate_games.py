@@ -33,11 +33,9 @@ def drive_until_need_host(eng: GameEngine, host_sid: str, max_steps: int = 200) 
         t = acts.get("type")
 
         if s.phase == "day_announce":
-            if host_sid != s.host_sid:
-                # 理论上房主 sid 应仍是 host
-                pass
-            s.phase = "day_talk"
-            s.add_log("（模拟）进入白天讨论。")
+            err = eng.ack_announce(host_sid)
+            if err:
+                raise SimError(f"确认天亮失败: {err}")
             continue
 
         if s.phase == "day_talk":
@@ -302,7 +300,7 @@ def simulate_one(seed: int, players: int = 12) -> dict:
             acts = eng._available_actions(me)
             t = acts.get("type")
             if s.phase == "day_announce":
-                s.phase = "day_talk"
+                eng.ack_announce("host")
             elif s.phase == "day_talk":
                 if acts.get("can_explode") and random.random() < 0.05:
                     eng.wolf_explode("host")

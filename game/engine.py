@@ -145,6 +145,9 @@ class GameState:
     sheriff_paused: bool = False  # 竞选因首爆暂停，次日续办
     sheriff_resume_phase: str | None = None  # "sheriff_withdraw" | "sheriff_elect"
 
+    # 天亮公布后待续：猎人 / 交徽 / 进入白天
+    pending_after_announce: dict[str, Any] | None = None
+
     def player_by_sid(self, sid: str) -> Player | None:
         for p in self.players:
             if p.sid == sid:
@@ -238,6 +241,7 @@ class GameEngine:
         self.s.election_explode_count = 0
         self.s.sheriff_paused = False
         self.s.sheriff_resume_phase = None
+        self.s.pending_after_announce = None
         self.s.mech_learned = False
         self.s.mech_learned_role = None
         self.s.mech_learned_seat = None
@@ -684,12 +688,14 @@ class GameEngine:
             self.s.add_log(f"天亮了，昨夜死亡：{seats} 号。")
 
         if self._check_win():
+            self.s.pending_after_announce = None
             return
-        self._continue_after_deaths(
-            hunter_seat=hunter_trigger,
-            hunter_from="night",
-            default_next="day_flow",
-        )
+        # 先停在公布阶段，等房主确认后再交徽 / 开枪 / 上警或讨论
+        self.s.pending_after_announce = {
+            "hunter_seat": hunter_trigger,
+            "hunter_from": "night",
+            "default_next": "day_flow",
+        }
 
     def _continue_after_deaths(
         self,
@@ -765,7 +771,17 @@ class GameEngine:
             return "当前不是公布阶段"
         if sid != self.s.host_sid:
             return "只有房主可以确认昨夜结果"
-        self._enter_day_flow()
+        pending = self.s.pending_after_announce or {
+            "hunter_seat": None,
+            "hunter_from": None,
+            "default_next": "day_flow",
+        }
+        self.s.pending_after_announce = None
+        self._continue_after_deaths(
+            hunter_seat=pending.get("hunter_seat"),
+            hunter_from=pending.get("hunter_from"),
+            default_next=pending.get("default_next") or "day_flow",
+        )
         return None
 
     def _candidate_seats(self) -> list[int]:
@@ -1618,6 +1634,7 @@ class GameEngine:
         self.s.election_explode_count = 0
         self.s.sheriff_paused = False
         self.s.sheriff_resume_phase = None
+        self.s.pending_after_announce = None
         self.s.log = []
         self.s.add_log("对局已重置，回到大厅。")
 

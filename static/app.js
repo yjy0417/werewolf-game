@@ -460,7 +460,7 @@
         : "昨夜平安夜";
       box.appendChild(desc(deaths));
       const btn = document.createElement("button");
-      btn.textContent = "确认并继续（首日将竞选警长）";
+      btn.textContent = "确认昨夜结果并继续";
       btn.onclick = () => socket.emit("action", { kind: "ack_announce" });
       box.appendChild(btn);
     } else if (a.type === "sheriff_run") {
