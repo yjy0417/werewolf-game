@@ -217,6 +217,8 @@ def on_action(data):
         err = eng.advance_to_vote(request.sid)
     elif kind == "vote":
         err = eng.vote(request.sid, int(data.get("target", 0)))
+    elif kind == "hunter_status_ack":
+        err = eng.hunter_status_ack(request.sid)
     elif kind == "hunter_shot":
         target = data.get("target")
         target_seat = int(target) if target not in (None, "", "skip") else None

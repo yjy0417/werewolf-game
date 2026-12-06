@@ -32,7 +32,7 @@
     medium: "通灵师：每晚查验真实身份。未学习的机械狼显示为「狼人」，已学习则显示其学习后的身份。",
     seer: "预言家：每晚查验阵营（狼人/好人）。",
     witch: "女巫：解药与毒药各一瓶，同晚只能用一瓶；首夜不能自救。若与守卫同守同救同一刀口，对方仍会死。",
-    hunter: "猎人：被刀或同守同救可开枪；被毒不能开枪。",
+    hunter: "猎人：被刀或同守同救可开枪；被毒不能开枪。每晚有猎人环节，会告知你今夜的开枪情况。",
     guard: "守卫：每晚守护一人，不能连续两晚守同一人；可挡狼刀。若与女巫解药同守同救，刀口仍死亡。",
   };
 
@@ -47,6 +47,7 @@
     { key: "night_medium", label: "通灵" },
     { key: "night_seer", label: "预言" },
     { key: "night_witch", label: "女巫" },
+    { key: "night_hunter", label: "猎人" },
     { key: "day_announce", label: "天亮" },
     { key: "sheriff_run", label: "上警" },
     { key: "sheriff_withdraw", label: "退水" },
@@ -618,6 +619,17 @@
         skip.onclick = () => socket.emit("action", { kind: "explode_skip_window" });
         box.appendChild(skip);
       }
+    } else if (a.type === "hunter_status") {
+      setHint("猎人夜间环节");
+      box.appendChild(title("猎人 · 开枪情况"));
+      box.appendChild(desc(a.text || state.you?.hunter_night?.text || "请确认你本夜的开枪情况。"));
+      if (a.can_shoot) {
+        box.appendChild(desc("天亮确认后你将进入开枪操作。"));
+      }
+      const btn = document.createElement("button");
+      btn.textContent = "知道了";
+      btn.onclick = () => socket.emit("action", { kind: "hunter_status_ack" });
+      box.appendChild(btn);
     } else if (a.type === "hunter_shot") {
       setHint("轮到你了");
       box.appendChild(title("猎人开枪"));

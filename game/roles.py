@@ -48,6 +48,21 @@ def is_wolf_role(role: Role | None) -> bool:
     return role in (Role.WEREWOLF, Role.MECHANICAL_WOLF)
 
 
+def is_villager_role(role: Role | None) -> bool:
+    return role == Role.VILLAGER
+
+
+def is_god_role(role: Role | None) -> bool:
+    """神牌：好人阵营中除平民以外的身份。"""
+    return role in (
+        Role.MEDIUM,
+        Role.SEER,
+        Role.WITCH,
+        Role.HUNTER,
+        Role.GUARD,
+    )
+
+
 def role_list_for_count(n: int) -> list[Role]:
     """按人数返回发牌列表。"""
     presets: dict[int, list[Role]] = {

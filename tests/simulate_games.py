@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import random
+import sys
 import traceback
 from collections import Counter
 
 from game.engine import GameEngine, RoomManager
-from game.roles import Role, is_wolf_role
+from game.roles import Role, is_god_role, is_villager_role, is_wolf_role
 
 
 class SimError(Exception):
@@ -145,6 +146,11 @@ def drive_until_need_host(eng: GameEngine, host_sid: str, max_steps: int = 200) 
             if err:
                 raise SimError(f"投票失败: {err}")
             continue
+        if t == "hunter_status":
+            err = eng.hunter_status_ack(host_sid)
+            if err:
+                raise SimError(f"猎人知情失败: {err}")
+            continue
         if t == "hunter_shot":
             targets = acts.get("targets") or []
             if targets and random.random() < 0.6:
@@ -248,14 +254,20 @@ def validate_invariants(eng: GameEngine, label: str) -> list[str]:
                     problems.append(f"{label}: 机械狼看到了普通狼身份 seat={pl['seat']}")
 
     if s.phase == "ended":
-        wolves = [p for p in s.alive_players() if is_wolf_role(p.role)]
-        humans = [p for p in s.alive_players() if not is_wolf_role(p.role)]
+        alive = s.alive_players()
+        wolves = [p for p in alive if is_wolf_role(p.role)]
+        gods = [p for p in alive if is_god_role(p.role)]
+        villagers = [p for p in alive if is_villager_role(p.role)]
         if s.winner == "好人阵营" and wolves:
             problems.append(f"{label}: 好人胜但仍有狼存活 {[p.seat for p in wolves]}")
-        if s.winner == "狼人阵营" and len(wolves) < len(humans):
-            problems.append(
-                f"{label}: 狼人胜但狼({len(wolves)}) < 民({len(humans)})"
-            )
+        if s.winner == "狼人阵营":
+            if not wolves:
+                problems.append(f"{label}: 狼人胜但场上已无狼")
+            elif gods and villagers:
+                problems.append(
+                    f"{label}: 狼人胜但神与民都还在 "
+                    f"gods={[p.seat for p in gods]} villagers={[p.seat for p in villagers]}"
+                )
         if s.winner is None:
             problems.append(f"{label}: ended 但无 winner")
 
@@ -355,6 +367,8 @@ def simulate_one(seed: int, players: int = 12) -> dict:
             elif t == "vote":
                 targets = acts.get("targets") or []
                 eng.vote("host", random.choice(targets + [0]) if targets else 0)
+            elif t == "hunter_status":
+                eng.hunter_status_ack("host")
             elif t == "hunter_shot":
                 eng.hunter_shoot("host", None)
             eng.run_bots()
@@ -393,7 +407,7 @@ def simulate_one(seed: int, players: int = 12) -> dict:
 
 
 def main() -> None:
-    n_games = 20
+    n_games = int(sys.argv[1]) if len(sys.argv) > 1 else 50
     results = []
     failures = []
     for i in range(n_games):
@@ -431,7 +445,7 @@ def main() -> None:
         for f in failures:
             print(f"  - {f}")
     else:
-        print("No blocking issues in 20 simulations.")
+        print(f"No blocking issues in {n_games} simulations.")
 
 
 if __name__ == "__main__":

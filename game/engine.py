@@ -12,6 +12,8 @@ from .roles import (
     ROLE_NAME_ZH,
     Camp,
     Role,
+    is_god_role,
+    is_villager_role,
     is_wolf_role,
     role_list_for_count,
 )
@@ -25,6 +27,7 @@ PHASE_ZH = {
     "night_medium": "夜晚 · 通灵师查验",
     "night_seer": "夜晚 · 预言家查验",
     "night_witch": "夜晚 · 女巫行动",
+    "night_hunter": "夜晚 · 猎人知情",
     "day_announce": "白天 · 公布昨夜",
     "sheriff_run": "白天 · 上警报名",
     "sheriff_withdraw": "白天 · 警上退水",
@@ -107,6 +110,9 @@ class GameState:
     day_votes: dict[str, int] = field(default_factory=dict)
     pending_hunter_seat: int | None = None
     last_hunter_from: str | None = None
+    # 猎人夜间知情：sid -> {text, can_shoot, died, reason}
+    hunter_night_info: dict[str, dict[str, Any]] = field(default_factory=dict)
+    hunter_night_ack: dict[str, bool] = field(default_factory=dict)
 
     # 守卫
     guard_protect: int | None = None
@@ -294,6 +300,8 @@ class GameEngine:
         self.s.witch_acted = False
         self.s.mech_witch_acted = False
         self.s.medium_acted = False
+        self.s.hunter_night_info.clear()
+        self.s.hunter_night_ack.clear()
         self.s.add_log(f"—— 第 {self.s.day} 夜 ——")
         self._enter_guard_phase()
 
@@ -731,31 +739,111 @@ class GameEngine:
 
         self.s.night_deaths = []
         hunter_trigger: int | None = None
+        death_reasons_for_hunter: dict[int, str] = {}
         for seat, reason in death_reason.items():
             p = self.s.player_by_seat(seat)
             if not p or not p.alive:
                 continue
+            death_reasons_for_hunter[seat] = reason
             # 猎人/机械猎人：刀死或同守同救可开枪；毒杀/反弹毒不可开枪
             if self._can_shoot_as_hunter(p) and reason in ("狼人袭击", "同守同救"):
                 hunter_trigger = seat
             self._kill(seat, reason)
 
+        # 若有可开枪猎人，必须先走知情/开枪，不能提前判胜（否则枪被吞）
+        if hunter_trigger is None and self._check_win():
+            self.s.pending_after_announce = None
+            self.s.phase = "ended"
+            return
+
+        # 猎人夜间知情：每人得知今晚自己的开枪情况，再进入天亮公布
+        self.s.pending_after_announce = {
+            "hunter_seat": hunter_trigger,
+            "hunter_from": "night",
+            "default_next": "day_flow",
+        }
+        self._start_hunter_night_phase(death_reasons_for_hunter, hunter_trigger)
+
+    def _is_hunter_role_player(self, p: Player) -> bool:
+        if p.role == Role.HUNTER:
+            return True
+        return p.role == Role.MECHANICAL_WOLF and self.s.mech_has_hunter
+
+    def _start_hunter_night_phase(
+        self, death_reasons: dict[int, str], hunter_trigger: int | None
+    ) -> None:
+        """每晚猎人环节：告知开枪情况（存活/可开枪/不可开枪）。"""
+        self.s.hunter_night_info.clear()
+        self.s.hunter_night_ack.clear()
+        # 本夜开始时具备猎人枪的人：当前仍在场上的记录（含刚死）
+        for p in self.s.players:
+            if not self._is_hunter_role_player(p):
+                continue
+            # 整晚从未存活过的跳过（开局就没这人）
+            died = p.seat in death_reasons
+            if not died and not p.alive:
+                continue
+            reason = death_reasons.get(p.seat)
+            can_shoot = bool(
+                died
+                and self._can_shoot_as_hunter(p)
+                and reason in ("狼人袭击", "同守同救")
+            )
+            if not died and p.alive:
+                text = (
+                    f"{p.seat} 号猎人环节：你今夜存活，枪支可用。"
+                    "若被刀或同守同救出局可开枪；若被毒则不能开枪。"
+                )
+            elif can_shoot:
+                text = (
+                    f"{p.seat} 号猎人环节：你因【{reason}】出局，可以开枪带走一人。"
+                )
+            elif died:
+                text = (
+                    f"{p.seat} 号猎人环节：你因【{reason}】出局，不能开枪。"
+                )
+            else:
+                continue
+            self.s.hunter_night_info[p.sid] = {
+                "text": text,
+                "can_shoot": can_shoot,
+                "died": died,
+                "reason": reason,
+                "seat": p.seat,
+            }
+
+        if not self.s.hunter_night_info:
+            self._enter_day_announce_after_hunter_night()
+            return
+
+        self.s.phase = "night_hunter"
+        self.s.add_log("进入猎人夜间环节（仅猎人可见开枪情况）。")
+
+    def hunter_status_ack(self, sid: str) -> str | None:
+        if self.s.phase != "night_hunter":
+            return "当前不是猎人知情环节"
+        if sid not in self.s.hunter_night_info:
+            return "你本夜没有猎人知情操作"
+        if sid in self.s.hunter_night_ack:
+            return "你已确认过"
+        self.s.hunter_night_ack[sid] = True
+        if all(s in self.s.hunter_night_ack for s in self.s.hunter_night_info):
+            self._enter_day_announce_after_hunter_night()
+        return None
+
+    def _enter_day_announce_after_hunter_night(self) -> None:
+        self.s.hunter_night_info.clear()
+        self.s.hunter_night_ack.clear()
         self.s.phase = "day_announce"
         if not self.s.night_deaths:
             self.s.add_log("昨夜是平安夜，无人死亡。")
         else:
             seats = "、".join(str(x) for x in self.s.night_deaths)
             self.s.add_log(f"天亮了，昨夜死亡：{seats} 号。")
-
-        if self._check_win():
+        # 若 pending 含可开枪猎人，不在此处判胜，留给开枪后再判定
+        pending = self.s.pending_after_announce or {}
+        if pending.get("hunter_seat") is None and self._check_win():
             self.s.pending_after_announce = None
-            return
-        # 先停在公布阶段，等房主确认后再交徽 / 开枪 / 上警或讨论
-        self.s.pending_after_announce = {
-            "hunter_seat": hunter_trigger,
-            "hunter_from": "night",
-            "default_next": "day_flow",
-        }
 
     def _continue_after_deaths(
         self,
@@ -1299,7 +1387,8 @@ class GameEngine:
         self.s.add_log(
             f"{seat} 号（{p.name}）被放逐（{counts[seat]/10:g}票），身份是{role_zh}。"
         )
-        if self._check_win():
+        # 猎人可开枪时先开枪，再判胜（避免票出猎人后直接结束）
+        if not can_shoot and self._check_win():
             return
         self._continue_after_deaths(
             hunter_seat=seat if can_shoot else None,
@@ -1351,18 +1440,26 @@ class GameEngine:
             self._begin_night()
 
     def _check_win(self) -> bool:
+        """胜负：好人屠狼；狼人屠边（屠光神牌或屠光平民）。"""
         alive = self.s.alive_players()
         wolves = [p for p in alive if is_wolf_role(p.role)]
-        humans = [p for p in alive if not is_wolf_role(p.role)]
+        gods = [p for p in alive if is_god_role(p.role)]
+        villagers = [p for p in alive if is_villager_role(p.role)]
         if not wolves:
             self.s.winner = "好人阵营"
             self.s.phase = "ended"
-            self.s.add_log("好人阵营获胜！")
+            self.s.add_log("好人阵营获胜！（狼人全灭）")
             return True
-        if len(wolves) >= len(humans):
+        # 屠边：神牌全灭或平民全灭（仍有狼存活）
+        if not gods:
             self.s.winner = "狼人阵营"
             self.s.phase = "ended"
-            self.s.add_log("狼人阵营获胜！")
+            self.s.add_log("狼人阵营获胜！（屠神）")
+            return True
+        if not villagers:
+            self.s.winner = "狼人阵营"
+            self.s.phase = "ended"
+            self.s.add_log("狼人阵营获胜！（屠民）")
             return True
         return False
 
@@ -1439,6 +1536,8 @@ class GameEngine:
                 }
             if me.role == Role.WEREWOLF and self.s.phase == "night_werewolf":
                 private["my_wolf_vote"] = self.s.wolf_votes.get(sid)
+            if self.s.phase == "night_hunter" and sid in self.s.hunter_night_info:
+                private["hunter_night"] = self.s.hunter_night_info[sid]
 
         return {
             "room_code": self.s.room_code,
@@ -1492,6 +1591,21 @@ class GameEngine:
             return {
                 "type": "hunter_shot",
                 "targets": [p.seat for p in self.s.alive_players()],
+            }
+
+        if phase == "night_hunter" and me.sid in self.s.hunter_night_info:
+            info = self.s.hunter_night_info[me.sid]
+            if me.sid in self.s.hunter_night_ack:
+                return {
+                    "type": "wait",
+                    "hint": "已确认开枪情况，等待其他猎人",
+                }
+            return {
+                "type": "hunter_status",
+                "text": info.get("text"),
+                "can_shoot": info.get("can_shoot"),
+                "died": info.get("died"),
+                "reason": info.get("reason"),
             }
 
         if not me.alive:
@@ -1674,6 +1788,8 @@ class GameEngine:
         self.s.day_votes.clear()
         self.s.pending_hunter_seat = None
         self.s.last_hunter_from = None
+        self.s.hunter_night_info.clear()
+        self.s.hunter_night_ack.clear()
         self.s.guard_protect = None
         self.s.last_guard_seat = None
         self.s.mech_learned = False
@@ -1695,6 +1811,8 @@ class GameEngine:
         self.s.sheriff_withdraw_choice.clear()
         self.s.after_sheriff_next = None
         self.s.pending_hunter_after_sheriff = None
+        self.s.hunter_night_info.clear()
+        self.s.hunter_night_ack.clear()
         self.s.explode_count = 0
         self.s.explode_passes.clear()
         self.s.election_explode_count = 0
@@ -1810,6 +1928,9 @@ class GameEngine:
         # 防卡死：阶段里已无人可行动则自动推进
         if phase == "night_witch" and not self._anyone_can_act("witch_act"):
             self._resolve_night()
+            return True
+        if phase == "night_hunter" and not self._anyone_can_act("hunter_status"):
+            self._enter_day_announce_after_hunter_night()
             return True
         if phase == "night_guard" and not self._anyone_can_act("guard"):
             self._after_guard()
@@ -2000,6 +2121,17 @@ class GameEngine:
                 self.witch_act(p.sid, use_save=use_save, poison_seat=poison)
                 return True
             return False
+
+        if phase == "night_hunter":
+            acted = False
+            for sid in list(self.s.hunter_night_info.keys()):
+                if sid in self.s.hunter_night_ack:
+                    continue
+                p = self.s.player_by_sid(sid)
+                if p and p.is_bot:
+                    self.hunter_status_ack(sid)
+                    acted = True
+            return acted
 
         if phase == "day_vote":
             acted = False

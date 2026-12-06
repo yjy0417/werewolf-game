@@ -157,7 +157,8 @@ def test_election_second_explode_swallows_badge():
         _seat(Role.WEREWOLF, 6),
         _seat(Role.VILLAGER, 3),
         _seat(Role.VILLAGER, 4),
-        _seat(Role.VILLAGER, 5),
+        _seat(Role.WITCH, 5),
+        _seat(Role.GUARD, 7),
     ]
     s.players[0].alive = False
     s.phase = "sheriff_withdraw"
@@ -196,9 +197,9 @@ def test_day_double_explode_swallows_existing_badge():
         _seat(Role.WEREWOLF, 2),
         _seat(Role.VILLAGER, 3),
         _seat(Role.VILLAGER, 4),
-        _seat(Role.VILLAGER, 5),
-        _seat(Role.VILLAGER, 6),
-        _seat(Role.VILLAGER, 7),
+        _seat(Role.WITCH, 5),
+        _seat(Role.HUNTER, 6),
+        _seat(Role.GUARD, 7),
     ]
     s.phase = "day_talk"
     s.day = 2
@@ -337,6 +338,136 @@ def test_mech_hunter_can_shoot_if_dies_night_one():
     assert not s.player_by_seat(4).alive
     pending = (s.pending_after_announce or {}).get("hunter_seat")
     assert pending == 4
+    assert s.phase == "night_hunter"
+    assert "s4" in s.hunter_night_info
+    assert s.hunter_night_info["s4"]["can_shoot"] is True
+
+
+def test_hunter_night_status_alive():
+    s = GameState(room_code="T", host_sid="s7")
+    s.players = [
+        _seat(Role.HUNTER, 7),
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.VILLAGER, 2),
+        _seat(Role.VILLAGER, 3),
+    ]
+    s.day = 1
+    s.night_victim = 2
+    eng = GameEngine(s)
+    eng._resolve_night()
+    assert s.phase == "night_hunter"
+    assert "s7" in s.hunter_night_info
+    assert s.hunter_night_info["s7"]["died"] is False
+    assert eng.hunter_status_ack("s7") is None
+    assert s.phase == "day_announce"
+
+
+def test_hunter_shot_not_swallowed_when_night_kill_would_end():
+    """刀死最后神牌猎人后即使已屠神，也必须先给开枪；带走最后的狼可翻盘。"""
+    s = GameState(room_code="T", host_sid="s1")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.HUNTER, 3),
+        _seat(Role.VILLAGER, 4),
+    ]
+    # 场上 1 狼 1 猎人 1 民；刀死猎人 → 屠神，但不能吞枪
+    s.day = 3
+    s.night_victim = 3
+    eng = GameEngine(s)
+    eng._resolve_night()
+    assert s.phase == "night_hunter"
+    assert s.winner is None
+    assert s.hunter_night_info["s3"]["can_shoot"] is True
+    assert eng.hunter_status_ack("s3") is None
+    assert s.phase == "day_announce"
+    assert (s.pending_after_announce or {}).get("hunter_seat") == 3
+    assert eng.ack_announce("s1") is None
+    assert s.phase == "hunter_shot"
+    assert s.pending_hunter_seat == 3
+    assert eng.hunter_shoot("s3", 1) is None
+    assert s.winner == "好人阵营"
+
+
+def test_hunter_shot_after_vote_not_swallowed():
+    """票出猎人导致屠神时，也要先开枪；带走狼后好人胜。"""
+    s = GameState(room_code="T", host_sid="s1")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.HUNTER, 2),
+        _seat(Role.VILLAGER, 3),
+    ]
+    s.day = 4
+    s.phase = "day_vote"
+    s.sheriff_elected = True
+    eng = GameEngine(s)
+    for p in s.alive_players():
+        s.day_votes[p.sid] = 2
+    eng._resolve_vote()
+    assert s.phase == "hunter_shot"
+    assert s.winner is None
+    assert eng.hunter_shoot("s2", 1) is None
+    assert s.winner == "好人阵营"
+
+
+def test_wolf_wins_by_killing_all_gods():
+    s = GameState(room_code="T", host_sid="s1")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.WITCH, 2),
+        _seat(Role.VILLAGER, 3),
+        _seat(Role.VILLAGER, 4),
+    ]
+    s.day = 2
+    s.night_victim = 2
+    eng = GameEngine(s)
+    eng._resolve_night()
+    # 无猎人开枪；神死光但民还在 → 屠神狼胜
+    assert s.phase == "ended"
+    assert s.winner == "狼人阵营"
+
+
+def test_wolf_wins_by_killing_all_villagers():
+    s = GameState(room_code="T", host_sid="s1")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.WITCH, 2),
+        _seat(Role.HUNTER, 3),
+        _seat(Role.VILLAGER, 4),
+    ]
+    s.day = 2
+    s.night_victim = 4
+    eng = GameEngine(s)
+    eng._resolve_night()
+    assert s.phase == "ended"
+    assert s.winner == "狼人阵营"
+
+
+def test_no_win_when_wolves_outnumber_but_both_sides_remain():
+    """旧规则「狼人数≥好人」不再判胜；神与民都还在则继续。"""
+    s = GameState(room_code="T", host_sid="s1")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.WEREWOLF, 2),
+        _seat(Role.WITCH, 3),
+        _seat(Role.VILLAGER, 4),
+    ]
+    s.day = 2
+    eng = GameEngine(s)
+    assert eng._check_win() is False
+    assert s.winner is None
+
+
+def test_good_wins_when_all_wolves_dead():
+    s = GameState(room_code="T", host_sid="s1")
+    s.players = [
+        _seat(Role.WEREWOLF, 1),
+        _seat(Role.WITCH, 2),
+        _seat(Role.VILLAGER, 3),
+    ]
+    s.players[0].alive = False
+    eng = GameEngine(s)
+    assert eng._check_win() is True
+    assert s.winner == "好人阵营"
 
 
 if __name__ == "__main__":
@@ -355,4 +486,11 @@ if __name__ == "__main__":
     test_mech_hunter_no_shot_when_poisoned()
     test_mech_skills_only_from_second_night()
     test_mech_hunter_can_shoot_if_dies_night_one()
+    test_hunter_night_status_alive()
+    test_hunter_shot_not_swallowed_when_night_kill_would_end()
+    test_hunter_shot_after_vote_not_swallowed()
+    test_wolf_wins_by_killing_all_gods()
+    test_wolf_wins_by_killing_all_villagers()
+    test_no_win_when_wolves_outnumber_but_both_sides_remain()
+    test_good_wins_when_all_wolves_dead()
     print("all night rules ok")
